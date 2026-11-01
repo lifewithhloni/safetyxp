@@ -65,8 +65,12 @@ describe("certificate eligibility and verification", () => {
     expect(getCertificateStatus("generating", futureExpiry)).toBe("INVALID");
     expect(getCertificateStatus("failed", futureExpiry)).toBe("INVALID");
     expect(getCertificateStatus("eligible", futureExpiry)).toBe("INVALID");
-    expect(getCertificateStatus("expired", futureExpiry)).toBe("INVALID");
     expect(getCertificateStatus("unknown", futureExpiry)).toBe("INVALID");
+  });
+
+  it("reports a stored expired status as expired, never valid", () => {
+    expect(getCertificateStatus("expired", new Date(Date.now() + 86400000).toISOString())).toBe("EXPIRED");
+    expect(getCertificateStatus("expired", null)).toBe("EXPIRED");
   });
 
   it("keeps revocation precedence over expiry", () => {

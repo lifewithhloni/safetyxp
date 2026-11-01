@@ -28,6 +28,11 @@ export function getCertificateStatus(status: string, expiresAt: string | null) {
     return "REVOKED" as const;
   }
 
+  // Legacy rows kept their stored "expired" status in migration 003.
+  if (status === "expired") {
+    return "EXPIRED" as const;
+  }
+
   // A certificate must be issued before its expiry date can make it valid.
   // In particular, generating, eligible, and failed records must never verify as valid.
   if (status !== "issued") {
