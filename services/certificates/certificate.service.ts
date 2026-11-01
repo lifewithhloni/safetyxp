@@ -740,6 +740,116 @@ export async function revokeCertificate(certificateId: string, reason: string) {
   return data as CertificateRecord;
 }
 
+export const REISSUE_REASON_CODES = ["name_correction", "details_correction", "document_reissue", "other"] as const;
+export type ReissueReasonCode = (typeof REISSUE_REASON_CODES)[number];
+
+export function isReissueReasonCode(value: unknown): value is ReissueReasonCode {
+  return typeof value === "string" && (REISSUE_REASON_CODES as readonly string[]).includes(value);
+}
+
+// Returns the normalised origin of NEXT_PUBLIC_SITE_URL, or null when it is missing or not
+// a bare origin. HTTPS is required in production; HTTP is accepted only outside production.
+// There is deliberately no fallback, and the raw value is never logged.
+export function resolveVerificationBaseUrl(): string | null {
+  const raw = process.env.NEXT_PUBLIC_SITE_URL?.trim();
+  if (!raw || /[?#]/.test(raw)) return null;
+
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+
+  const httpAllowed = process.env.NODE_ENV !== "production";
+  if (url.protocol !== "https:" && !(httpAllowed && url.protocol === "http:")) return null;
+  if (url.username || url.password) return null;
+  if (url.pathname !== "/" || url.search || url.hash) return null;
+
+  return url.origin;
+}
+
+export type CertificateReissueErrorCode =
+  | "forbidden"
+  | "invalid_reason"
+  | "config_error"
+  | "not_found"
+  | "lookup_failed"
+  | "not_reissuable"
+  | "expired"
+  | "evidence_incomplete"
+  | "evidence_unverifiable"
+  | "cleanup_audit_failed"
+  | "conflicting_certificate"
+  | "replacement_not_issued"
+  | "replacement_outcome_unknown"
+  | "replacement_issued_audit_incomplete"
+  | "replacement_issued_original_not_revoked"
+  | "replacement_issued_original_state_unknown"
+  | "completed_with_audit_gap";
+
+export type ReissueEvidenceCheck =
+  | "campaign_id"
+  | "issued_at"
+  | "certificate_number"
+  | "verification_code"
+  | "storage_path"
+  | "employee"
+  | "campaign"
+  | "company"
+  | "participant"
+  | "generation_audit"
+  | "stored_pdf";
+
+const CERTIFICATE_REISSUE_ERROR_MESSAGES: Record<CertificateReissueErrorCode, string> = {
+  forbidden: "Only company administrators can reissue certificates.",
+  invalid_reason: "A valid reissue reason code is required.",
+  config_error: "Certificate verification URL is not configured.",
+  not_found: "Certificate not found.",
+  lookup_failed: "The certificate could not be loaded.",
+  not_reissuable: "Only currently issued certificates can be reissued.",
+  expired: "Expired certificates cannot be reissued.",
+  evidence_incomplete: "Certificate issuance evidence is incomplete.",
+  evidence_unverifiable: "Certificate issuance evidence could not be verified.",
+  cleanup_audit_failed: "An abandoned certificate draft could not be recorded.",
+  conflicting_certificate: "Another active certificate exists for this employee and campaign.",
+  replacement_not_issued: "The replacement could not be issued. The original certificate remains valid.",
+  replacement_outcome_unknown: "The replacement outcome could not be confirmed. The original certificate remains valid.",
+  replacement_issued_audit_incomplete:
+    "The replacement was issued, but its audit record is incomplete. The original certificate remains valid.",
+  replacement_issued_original_not_revoked:
+    "The replacement certificate was issued, but the original could not be revoked and remains valid. Manual administrator action is required.",
+  replacement_issued_original_state_unknown:
+    "The replacement certificate was issued, but the original certificate's status could not be confirmed. Manual administrator review is required.",
+  completed_with_audit_gap: "The certificate was reissued, but the supersession audit record could not be written.",
+};
+
+// The message is fixed per code; underlying database or storage errors are kept only as a
+// non-enumerable cause and never appear in the message.
+export class CertificateReissueError extends Error {
+  readonly code: CertificateReissueErrorCode;
+  readonly replacementCertificateId?: string;
+  readonly originalCertificateId?: string;
+  readonly failedChecks?: readonly ReissueEvidenceCheck[];
+
+  constructor(
+    code: CertificateReissueErrorCode,
+    details: {
+      replacementCertificateId?: string;
+      originalCertificateId?: string;
+      failedChecks?: readonly ReissueEvidenceCheck[];
+    } = {},
+    cause?: unknown
+  ) {
+    super(CERTIFICATE_REISSUE_ERROR_MESSAGES[code], cause === undefined ? undefined : { cause });
+    this.name = "CertificateReissueError";
+    this.code = code;
+    if (details.replacementCertificateId !== undefined) this.replacementCertificateId = details.replacementCertificateId;
+    if (details.originalCertificateId !== undefined) this.originalCertificateId = details.originalCertificateId;
+    if (details.failedChecks !== undefined) this.failedChecks = Object.freeze([...details.failedChecks]);
+  }
+}
+
 export async function reissueCertificate(certificateId: string, reason: string) {
   const existing = await getCertificate(certificateId);
   if (!existing || !existing.campaign_id) {
