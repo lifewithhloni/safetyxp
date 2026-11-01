@@ -50,6 +50,14 @@ const nextConfig: NextConfig = {
   },
 };
 
+// Upload source maps only from an explicitly opted-in Vercel build with a token present.
+// CI alone never enables upload. The token must be a real environment variable:
+// .env.sentry-build-plugin is loaded after this file is evaluated, so it cannot enable upload.
+const uploadSourceMaps =
+  process.env.SENTRY_UPLOAD_SOURCEMAPS === "true" &&
+  process.env.VERCEL === "1" &&
+  Boolean(process.env.SENTRY_AUTH_TOKEN);
+
 export default withSentryConfig(nextConfig, {
   // For all available options, see:
   // https://www.npmjs.com/package/@sentry/webpack-plugin#options
@@ -66,6 +74,20 @@ export default withSentryConfig(nextConfig, {
 
   // Upload a larger set of source maps for prettier stack traces (increases build time)
   widenClientFileUpload: true,
+
+  // Never send build plugin telemetry to Sentry.
+  telemetry: false,
+
+  // Without the explicit upload gate, skip source map generation and upload entirely.
+  sourcemaps: {
+    disable: !uploadSourceMaps,
+  },
+
+  // Create and finalize a Sentry release only for builds that upload source maps.
+  release: {
+    create: uploadSourceMaps,
+    finalize: uploadSourceMaps,
+  },
 
   webpack: {
     // Tree-shaking options for reducing bundle size
