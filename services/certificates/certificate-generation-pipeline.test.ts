@@ -386,10 +386,10 @@ describe("verified failure handling", () => {
     expect(sentryMock).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ outcome: "generation_outcome_unknown" }));
   });
 
-  it.each([
+  it.each<[label: string, reread: "error" | "throw"]>([
     ["the re-read returns an error", "error"],
     ["the re-read throws", "throw"],
-  ] as const)("9: never deletes the PDF of a row that may be issued when %s", async (_label, reread) => {
+  ])("9: never deletes the PDF of a row that may be issued when %s", async (_label, reread) => {
     faults.finalize = "commit_then_error";
     faults.reread = reread;
 
