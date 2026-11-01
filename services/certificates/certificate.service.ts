@@ -1,8 +1,14 @@
 import { createServerSupabaseClient, getCurrentProfile } from "@/lib/supabase/server";
 import { supabaseAdmin } from "@/lib/supabase/admin";
+import { reportServerError } from "@/lib/security/sentry-server";
 import { dispatchNotificationEvent } from "@/services/notifications/event.service";
 import { buildCertificateRecord, generateCertificatePdf } from "./certificate-generation.service";
-import { getSignedCertificateDownloadUrl, storeCertificate } from "./certificate-storage.service";
+import {
+  certificateStoragePath,
+  getSignedCertificateDownloadUrl,
+  removeCertificateObject,
+  storeCertificate,
+} from "./certificate-storage.service";
 import {
   defaultCertificateRequirements,
   evaluateCertificateEligibility as evaluateEligibilityRules,
@@ -51,8 +57,10 @@ type MissionProgressRow = {
   status: string;
 };
 
-async function logAudit(companyId: string, userId: string | null, action: string, entityId: string, metadata: Record<string, unknown>) {
-  await supabaseAdmin.from("audit_logs").insert({
+// Returns whether the audit insert succeeded. Insert errors are reported to the caller
+// through the return value and are never thrown.
+async function logAudit(companyId: string, userId: string | null, action: string, entityId: string, metadata: Record<string, unknown>): Promise<boolean> {
+  const { error } = await supabaseAdmin.from("audit_logs").insert({
     company_id: companyId,
     user_id: userId,
     action,
@@ -60,6 +68,8 @@ async function logAudit(companyId: string, userId: string | null, action: string
     entity_id: entityId,
     metadata,
   });
+
+  return !error;
 }
 
 function resolveRequirementConfig(campaign: CampaignRequirementRow): CertificateRequirementConfig {
@@ -201,7 +211,7 @@ export async function issueCertificate(campaignId: string, employeeId: string) {
     ? new Date(now.getTime() + expiryDays * 24 * 60 * 60 * 1000).toISOString()
     : null;
 
-  const certificate = await generateAndPersistCertificate({
+  const { certificate } = await generateAndPersistCertificate({
     companyId: eligibility.campaign.company_id,
     employeeId,
     campaignId,
@@ -218,6 +228,35 @@ export async function issueCertificate(campaignId: string, employeeId: string) {
   };
 }
 
+export type CertificateGenerationStage = "insert" | "pdf" | "upload" | "finalize";
+export type CertificatePdfCleanup = "not_uploaded" | "removed" | "retained" | "unknown_state_retained";
+
+export class CertificateGenerationFailedError extends Error {
+  readonly certificateId: string | null;
+  readonly stage: CertificateGenerationStage;
+  readonly pdfCleanup: CertificatePdfCleanup;
+
+  constructor(certificateId: string | null, stage: CertificateGenerationStage, pdfCleanup: CertificatePdfCleanup, cause: unknown) {
+    super(`Certificate generation failed at the ${stage} stage.`, { cause });
+    this.name = "CertificateGenerationFailedError";
+    this.certificateId = certificateId;
+    this.stage = stage;
+    this.pdfCleanup = pdfCleanup;
+  }
+}
+
+export class CertificateGenerationOutcomeUnknownError extends Error {
+  readonly certificateId: string;
+  readonly stage: CertificateGenerationStage;
+
+  constructor(certificateId: string, stage: CertificateGenerationStage, cause: unknown) {
+    super(`Certificate generation outcome could not be confirmed after the ${stage} stage.`, { cause });
+    this.name = "CertificateGenerationOutcomeUnknownError";
+    this.certificateId = certificateId;
+    this.stage = stage;
+  }
+}
+
 type CertificateGenerationInput = {
   companyId: string;
   employeeId: string;
@@ -226,13 +265,30 @@ type CertificateGenerationInput = {
   issuedAt: string;
   expiresAt: string | null;
   auditActorId: string | null;
+  // Used instead of NEXT_PUBLIC_SITE_URL and its localhost fallback when supplied.
+  verificationBaseUrl?: string;
+  // Used instead of looking up the employee and company names when supplied.
+  displayNames?: { employeeName: string; companyName: string };
+  // Enables verified failure handling: conditional status transitions, a persisted-state
+  // check, and PDF removal only once the database confirms the certificate is "failed".
+  removeUploadedPdfOnFailure?: boolean;
 };
 
+export type CertificateGenerationResult = {
+  certificate: CertificateRecord;
+  audit: { started: boolean; completed: boolean };
+};
+
+const CERTIFICATE_COLUMNS = "id, company_id, employee_id, campaign_id, certificate_number, issued_at, expires_at, status, verification_code, storage_path, created_at, updated_at";
+
 // Shared generation pipeline: inserts a "generating" draft, renders and stores the PDF,
-// then marks the row "issued". On any failure after the draft insert the row is marked
-// "failed" and the error is rethrown. Callers own eligibility and duplicate checks.
-async function generateAndPersistCertificate(input: CertificateGenerationInput): Promise<CertificateRecord> {
+// then marks the row "issued". Callers own eligibility and duplicate checks.
+// Without removeUploadedPdfOnFailure, any failure after the draft insert marks the row
+// "failed" unconditionally and rethrows the original error (normal issuance behaviour).
+// Exported for direct tests only; not part of the public certificate service index.
+export async function generateAndPersistCertificate(input: CertificateGenerationInput): Promise<CertificateGenerationResult> {
   const { companyId, employeeId, campaignId, issuedAt, auditActorId } = input;
+  const verifiedFailureHandling = input.removeUploadedPdfOnFailure === true;
 
   const draftRecord = buildCertificateRecord({
     companyId,
@@ -249,33 +305,47 @@ async function generateAndPersistCertificate(input: CertificateGenerationInput):
     .single();
 
   if (insertError || !inserted) {
+    if (verifiedFailureHandling) {
+      throw new CertificateGenerationFailedError(null, "insert", "not_uploaded", insertError);
+    }
     throw new Error(insertError?.message || "Failed to create certificate draft.");
   }
 
-  await logAudit(companyId, auditActorId, "Certificate Generation Started", inserted.id, {
+  const started = await logAudit(companyId, auditActorId, "Certificate Generation Started", inserted.id, {
     campaignId,
     employeeId,
   });
 
-  try {
-    const { data: employee } = await supabaseAdmin
-      .from("profiles")
-      .select("first_name, last_name")
-      .eq("id", employeeId)
-      .single();
-    const { data: company } = await supabaseAdmin
-      .from("companies")
-      .select("name")
-      .eq("id", companyId)
-      .single();
+  let stage: CertificateGenerationStage = "pdf";
+  let uploadAttempted = false;
 
-    const siteUrl = process.env.NEXT_PUBLIC_SITE_URL || "http://localhost:3000";
+  try {
+    let employeeName: string;
+    let companyName: string;
+    if (input.displayNames) {
+      ({ employeeName, companyName } = input.displayNames);
+    } else {
+      const { data: employee } = await supabaseAdmin
+        .from("profiles")
+        .select("first_name, last_name")
+        .eq("id", employeeId)
+        .single();
+      const { data: company } = await supabaseAdmin
+        .from("companies")
+        .select("name")
+        .eq("id", companyId)
+        .single();
+      employeeName = `${employee?.first_name ?? ""} ${employee?.last_name ?? ""}`.trim() || "Employee";
+      companyName = company?.name ?? "SafetyXP";
+    }
+
+    const siteUrl = input.verificationBaseUrl ?? (process.env.NEXT_PUBLIC_SITE_URL || "http://localhost:3000");
     const verificationUrl = `${siteUrl.replace(/\/$/, "")}/verify/${inserted.verification_code}`;
 
     const pdfBytes = await generateCertificatePdf({
-      employeeName: `${employee?.first_name ?? ""} ${employee?.last_name ?? ""}`.trim() || "Employee",
+      employeeName,
       campaignName: input.campaignName,
-      companyName: company?.name ?? "SafetyXP",
+      companyName,
       certificateNumber: inserted.certificate_number,
       verificationCode: inserted.verification_code,
       issuedAt: inserted.issued_at ?? issuedAt,
@@ -283,16 +353,23 @@ async function generateAndPersistCertificate(input: CertificateGenerationInput):
       verificationUrl,
     });
 
+    stage = "upload";
+    uploadAttempted = true;
     const storage = await storeCertificate(inserted.id, inserted.company_id, pdfBytes);
 
-    const { data: updated, error: updateError } = await supabaseAdmin
+    stage = "finalize";
+    let finalize = supabaseAdmin
       .from("certificates")
       .update({
         status: "issued",
         storage_path: storage.storagePath,
         updated_at: new Date().toISOString(),
       })
-      .eq("id", inserted.id)
+      .eq("id", inserted.id);
+    if (verifiedFailureHandling) {
+      finalize = finalize.eq("status", "generating");
+    }
+    const { data: updated, error: updateError } = await finalize
       .select("id, company_id, employee_id, campaign_id, certificate_number, issued_at, expires_at, status, verification_code, storage_path, created_at, updated_at")
       .single();
 
@@ -300,14 +377,28 @@ async function generateAndPersistCertificate(input: CertificateGenerationInput):
       throw new Error(updateError?.message || "Failed to finalize certificate.");
     }
 
-    await logAudit(inserted.company_id, auditActorId, "Certificate Generated", inserted.id, {
+    const completed = await logAudit(inserted.company_id, auditActorId, "Certificate Generated", inserted.id, {
       campaignId,
       employeeId,
       status: "issued",
     });
 
-    return updated as CertificateRecord;
+    return { certificate: updated as CertificateRecord, audit: { started, completed } };
   } catch (error) {
+    if (verifiedFailureHandling) {
+      return resolveVerifiedGenerationFailure({
+        error,
+        stage,
+        uploadAttempted,
+        certificateId: inserted.id,
+        companyId: inserted.company_id,
+        campaignId,
+        employeeId,
+        auditActorId,
+        started,
+      });
+    }
+
     await supabaseAdmin
       .from("certificates")
       .update({ status: "failed", updated_at: new Date().toISOString() })
@@ -321,6 +412,127 @@ async function generateAndPersistCertificate(input: CertificateGenerationInput):
 
     throw error;
   }
+}
+
+type PersistedCertificateState =
+  | { state: "issued"; certificate: CertificateRecord }
+  | { state: "failed" }
+  | { state: "unknown" };
+
+// A failed or ambiguous database response does not prove the finalize update did not
+// commit. Mark "failed" only while the row is still "generating"; otherwise read back the
+// stored state. Anything that cannot be confirmed is reported as unknown.
+async function confirmPersistedCertificateState(certificateId: string, expectedPath: string): Promise<PersistedCertificateState> {
+  try {
+    const { data: marked, error: markError } = await supabaseAdmin
+      .from("certificates")
+      .update({ status: "failed", updated_at: new Date().toISOString() })
+      .eq("id", certificateId)
+      .eq("status", "generating")
+      .select("id");
+
+    if (!markError && Array.isArray(marked) && marked.length === 1) {
+      return { state: "failed" };
+    }
+  } catch {
+    // Fall through to reading the persisted state.
+  }
+
+  try {
+    const { data, error } = await supabaseAdmin
+      .from("certificates")
+      .select(CERTIFICATE_COLUMNS)
+      .eq("id", certificateId)
+      .maybeSingle();
+
+    if (error || !data) return { state: "unknown" };
+    if (data.status === "issued" && data.storage_path === expectedPath) {
+      return { state: "issued", certificate: data as CertificateRecord };
+    }
+    if (data.status === "failed") return { state: "failed" };
+    return { state: "unknown" };
+  } catch {
+    return { state: "unknown" };
+  }
+}
+
+function reportCertificateGenerationIssue(error: unknown, stage: CertificateGenerationStage, outcome: string) {
+  try {
+    reportServerError(error, { component: "certificates", operation: "generate_certificate", failure_scope: stage, outcome });
+  } catch {
+    // Reporting must never replace the generation outcome.
+  }
+}
+
+async function logAuditSafely(...args: Parameters<typeof logAudit>): Promise<boolean> {
+  try {
+    return await logAudit(...args);
+  } catch {
+    return false;
+  }
+}
+
+async function resolveVerifiedGenerationFailure(context: {
+  error: unknown;
+  stage: CertificateGenerationStage;
+  uploadAttempted: boolean;
+  certificateId: string;
+  companyId: string;
+  campaignId: string;
+  employeeId: string;
+  auditActorId: string | null;
+  started: boolean;
+}): Promise<CertificateGenerationResult> {
+  const { error, stage, uploadAttempted, certificateId, companyId, campaignId, employeeId, auditActorId, started } = context;
+  const expectedPath = certificateStoragePath(companyId, certificateId);
+  const persisted = await confirmPersistedCertificateState(certificateId, expectedPath);
+
+  if (persisted.state === "issued") {
+    reportCertificateGenerationIssue(error, stage, "finalize_ambiguous_recovered");
+    const completed = await logAuditSafely(companyId, auditActorId, "Certificate Generated", certificateId, {
+      campaignId,
+      employeeId,
+      status: "issued",
+    });
+    return { certificate: persisted.certificate, audit: { started, completed } };
+  }
+
+  if (persisted.state === "failed") {
+    let pdfCleanup: CertificatePdfCleanup = "not_uploaded";
+    if (uploadAttempted) {
+      const removal = await removeCertificateObject(expectedPath).catch(() => ({ ok: false as const }));
+      pdfCleanup = removal.ok ? "removed" : "retained";
+      if (!removal.ok) {
+        reportCertificateGenerationIssue(error, stage, "pdf_retained_remove_failed");
+      }
+    }
+
+    const audited = await logAuditSafely(companyId, auditActorId, "Certificate Generation Failed", certificateId, {
+      campaignId,
+      employeeId,
+      failureStage: stage,
+      pdfCleanup,
+    });
+    if (!audited) {
+      reportCertificateGenerationIssue(error, stage, "failure_audit_failed");
+    }
+
+    throw new CertificateGenerationFailedError(certificateId, stage, pdfCleanup, error);
+  }
+
+  const pdfCleanup: CertificatePdfCleanup = uploadAttempted ? "unknown_state_retained" : "not_uploaded";
+  reportCertificateGenerationIssue(error, stage, "generation_outcome_unknown");
+  const audited = await logAuditSafely(companyId, auditActorId, "Certificate Generation Outcome Unknown", certificateId, {
+    campaignId,
+    employeeId,
+    failureStage: stage,
+    pdfCleanup,
+  });
+  if (!audited) {
+    reportCertificateGenerationIssue(error, stage, "outcome_unknown_audit_failed");
+  }
+
+  throw new CertificateGenerationOutcomeUnknownError(certificateId, stage, error);
 }
 
 export async function getEmployeeCertificates() {
