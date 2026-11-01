@@ -33,6 +33,14 @@ jest.mock("@/services/notifications/event.service", () => ({
   dispatchNotificationEvent: jest.fn(),
 }));
 
+// issueCertificate holds the shared issuance lock; lock behaviour is covered in
+// certificate-issuance-lock.test.ts, so here the lock is always granted and released.
+jest.mock("@/services/automation/scheduler.service", () => ({
+  CRON_JOB_LOCK_TTL_MS: 5 * 60 * 1000,
+  acquireCronLock: jest.fn(async () => ({ acquired: true })),
+  releaseCronLock: jest.fn(async () => true),
+}));
+
 jest.mock("./certificate-storage.service", () => {
   const actual = jest.requireActual("./certificate-storage.service") as Record<string, unknown>;
   return { ...actual, storeCertificate: jest.fn(), removeCertificateObject: jest.fn() };

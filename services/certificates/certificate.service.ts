@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { createServerSupabaseClient, getCurrentProfile } from "@/lib/supabase/server";
 import { supabaseAdmin } from "@/lib/supabase/admin";
 import { reportServerError } from "@/lib/security/sentry-server";
+import { acquireCronLock, CRON_JOB_LOCK_TTL_MS, releaseCronLock } from "@/services/automation/scheduler.service";
 import { dispatchNotificationEvent } from "@/services/notifications/event.service";
 import { buildCertificateRecord, generateCertificatePdf } from "./certificate-generation.service";
 import {
@@ -176,6 +178,57 @@ export async function evaluateCampaignCertificateEligibility(campaignId: string,
   };
 }
 
+export class CertificateOperationInProgressError extends Error {
+  constructor() {
+    super("A certificate operation for this employee and campaign is already in progress.");
+    this.name = "CertificateOperationInProgressError";
+  }
+}
+
+function certificateIssuanceLockName(companyId: string, employeeId: string, campaignId: string) {
+  return `certificate-issuance:${companyId}:${employeeId}:${campaignId}`;
+}
+
+function reportCertificateLockIssue(error: unknown, outcome: string) {
+  try {
+    reportServerError(error, { component: "certificates", operation: "issuance_lock", outcome });
+  } catch {
+    // Reporting must never replace the task outcome.
+  }
+}
+
+// Serialises issuance and reissue for one company, employee and campaign. The lock is not
+// re-entrant: never call this from inside a task that already holds it.
+// Every caller must run in a function whose maximum execution time is 120 seconds or less,
+// well inside the lock lease (CRON_JOB_LOCK_TTL_MS), so a live operation never outlives it.
+async function withCertificateIssuanceLock<T>(
+  companyId: string,
+  employeeId: string,
+  campaignId: string,
+  task: () => Promise<T>
+): Promise<T> {
+  const lockName = certificateIssuanceLockName(companyId, employeeId, campaignId);
+  const ownerToken = randomUUID();
+  const lock = await acquireCronLock(lockName, CRON_JOB_LOCK_TTL_MS, ownerToken);
+
+  if (!lock.acquired) {
+    throw new CertificateOperationInProgressError();
+  }
+
+  try {
+    return await task();
+  } finally {
+    try {
+      const released = await releaseCronLock(lockName, ownerToken);
+      if (!released) {
+        reportCertificateLockIssue(new Error("Certificate issuance lock was not held at release."), "lock_not_held_at_release");
+      }
+    } catch (releaseError) {
+      reportCertificateLockIssue(releaseError, "lock_release_failed");
+    }
+  }
+}
+
 export async function issueCertificate(campaignId: string, employeeId: string) {
   const eligibility = await evaluateCampaignCertificateEligibility(campaignId, employeeId);
 
@@ -187,45 +240,47 @@ export async function issueCertificate(campaignId: string, employeeId: string) {
     };
   }
 
-  const existing = await supabaseAdmin
-    .from("certificates")
-    .select("id, company_id, employee_id, campaign_id, certificate_number, issued_at, expires_at, status, verification_code, storage_path, created_at, updated_at")
-    .eq("company_id", eligibility.campaign.company_id)
-    .eq("employee_id", employeeId)
-    .eq("campaign_id", campaignId)
-    .in("status", ["issued", "eligible", "generating"])
-    .maybeSingle();
+  return withCertificateIssuanceLock(eligibility.campaign.company_id, employeeId, campaignId, async () => {
+    const existing = await supabaseAdmin
+      .from("certificates")
+      .select("id, company_id, employee_id, campaign_id, certificate_number, issued_at, expires_at, status, verification_code, storage_path, created_at, updated_at")
+      .eq("company_id", eligibility.campaign.company_id)
+      .eq("employee_id", employeeId)
+      .eq("campaign_id", campaignId)
+      .in("status", ["issued", "eligible", "generating"])
+      .maybeSingle();
 
-  if (existing.data) {
+    if (existing.data) {
+      return {
+        issued: true,
+        reasons: [],
+        certificate: existing.data as CertificateRecord,
+      };
+    }
+
+    const now = new Date();
+    const issuedAt = now.toISOString();
+    const expiryDays = eligibility.config.certificateExpiryDays;
+    const expiresAt = typeof expiryDays === "number" && expiryDays > 0
+      ? new Date(now.getTime() + expiryDays * 24 * 60 * 60 * 1000).toISOString()
+      : null;
+
+    const { certificate } = await generateAndPersistCertificate({
+      companyId: eligibility.campaign.company_id,
+      employeeId,
+      campaignId,
+      campaignName: eligibility.campaign.name,
+      issuedAt,
+      expiresAt,
+      auditActorId: employeeId,
+    });
+
     return {
       issued: true,
       reasons: [],
-      certificate: existing.data as CertificateRecord,
+      certificate,
     };
-  }
-
-  const now = new Date();
-  const issuedAt = now.toISOString();
-  const expiryDays = eligibility.config.certificateExpiryDays;
-  const expiresAt = typeof expiryDays === "number" && expiryDays > 0
-    ? new Date(now.getTime() + expiryDays * 24 * 60 * 60 * 1000).toISOString()
-    : null;
-
-  const { certificate } = await generateAndPersistCertificate({
-    companyId: eligibility.campaign.company_id,
-    employeeId,
-    campaignId,
-    campaignName: eligibility.campaign.name,
-    issuedAt,
-    expiresAt,
-    auditActorId: employeeId,
   });
-
-  return {
-    issued: true,
-    reasons: [],
-    certificate,
-  };
 }
 
 export type CertificateGenerationStage = "insert" | "pdf" | "upload" | "finalize";
