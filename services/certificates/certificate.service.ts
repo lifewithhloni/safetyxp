@@ -201,12 +201,45 @@ export async function issueCertificate(campaignId: string, employeeId: string) {
     ? new Date(now.getTime() + expiryDays * 24 * 60 * 60 * 1000).toISOString()
     : null;
 
-  const draftRecord = buildCertificateRecord({
+  const certificate = await generateAndPersistCertificate({
     companyId: eligibility.campaign.company_id,
     employeeId,
     campaignId,
+    campaignName: eligibility.campaign.name,
     issuedAt,
     expiresAt,
+    auditActorId: employeeId,
+  });
+
+  return {
+    issued: true,
+    reasons: [],
+    certificate,
+  };
+}
+
+type CertificateGenerationInput = {
+  companyId: string;
+  employeeId: string;
+  campaignId: string;
+  campaignName: string;
+  issuedAt: string;
+  expiresAt: string | null;
+  auditActorId: string | null;
+};
+
+// Shared generation pipeline: inserts a "generating" draft, renders and stores the PDF,
+// then marks the row "issued". On any failure after the draft insert the row is marked
+// "failed" and the error is rethrown. Callers own eligibility and duplicate checks.
+async function generateAndPersistCertificate(input: CertificateGenerationInput): Promise<CertificateRecord> {
+  const { companyId, employeeId, campaignId, issuedAt, auditActorId } = input;
+
+  const draftRecord = buildCertificateRecord({
+    companyId,
+    employeeId,
+    campaignId,
+    issuedAt,
+    expiresAt: input.expiresAt,
   });
 
   const { data: inserted, error: insertError } = await supabaseAdmin
@@ -219,7 +252,7 @@ export async function issueCertificate(campaignId: string, employeeId: string) {
     throw new Error(insertError?.message || "Failed to create certificate draft.");
   }
 
-  await logAudit(eligibility.campaign.company_id, employeeId, "Certificate Generation Started", inserted.id, {
+  await logAudit(companyId, auditActorId, "Certificate Generation Started", inserted.id, {
     campaignId,
     employeeId,
   });
@@ -233,7 +266,7 @@ export async function issueCertificate(campaignId: string, employeeId: string) {
     const { data: company } = await supabaseAdmin
       .from("companies")
       .select("name")
-      .eq("id", eligibility.campaign.company_id)
+      .eq("id", companyId)
       .single();
 
     const siteUrl = process.env.NEXT_PUBLIC_SITE_URL || "http://localhost:3000";
@@ -241,7 +274,7 @@ export async function issueCertificate(campaignId: string, employeeId: string) {
 
     const pdfBytes = await generateCertificatePdf({
       employeeName: `${employee?.first_name ?? ""} ${employee?.last_name ?? ""}`.trim() || "Employee",
-      campaignName: eligibility.campaign.name,
+      campaignName: input.campaignName,
       companyName: company?.name ?? "SafetyXP",
       certificateNumber: inserted.certificate_number,
       verificationCode: inserted.verification_code,
@@ -267,24 +300,20 @@ export async function issueCertificate(campaignId: string, employeeId: string) {
       throw new Error(updateError?.message || "Failed to finalize certificate.");
     }
 
-    await logAudit(inserted.company_id, employeeId, "Certificate Generated", inserted.id, {
+    await logAudit(inserted.company_id, auditActorId, "Certificate Generated", inserted.id, {
       campaignId,
       employeeId,
       status: "issued",
     });
 
-    return {
-      issued: true,
-      reasons: [],
-      certificate: updated as CertificateRecord,
-    };
+    return updated as CertificateRecord;
   } catch (error) {
     await supabaseAdmin
       .from("certificates")
       .update({ status: "failed", updated_at: new Date().toISOString() })
       .eq("id", inserted.id);
 
-    await logAudit(inserted.company_id, employeeId, "Certificate Generation Failed", inserted.id, {
+    await logAudit(inserted.company_id, auditActorId, "Certificate Generation Failed", inserted.id, {
       campaignId,
       employeeId,
       error: error instanceof Error ? error.message : "Unknown",
