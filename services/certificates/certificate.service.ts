@@ -707,38 +707,222 @@ export async function getCertificate(certificateId: string) {
   return (data ?? null) as CertificateRecord | null;
 }
 
-export async function revokeCertificate(certificateId: string, reason: string) {
-  const supabase = await createServerSupabaseClient();
+// Neutral codes only: audit metadata is readable by employees of the same company.
+export const REVOCATION_REASON_CODES = ["issued_in_error", "requirements_not_met", "administrative_action", "other"] as const;
+export type RevocationReasonCode = (typeof REVOCATION_REASON_CODES)[number];
+
+export function isRevocationReasonCode(value: unknown): value is RevocationReasonCode {
+  return typeof value === "string" && (REVOCATION_REASON_CODES as readonly string[]).includes(value);
+}
+
+export type CertificateRevocationErrorCode =
+  | "forbidden"
+  | "not_found"
+  | "invalid_reason_code"
+  | "already_revoked"
+  | "not_revocable"
+  | "operation_in_progress"
+  | "lookup_failed"
+  | "audit_unavailable"
+  | "revocation_failed"
+  | "revocation_state_unknown"
+  | "revoked_audit_incomplete";
+
+const CERTIFICATE_REVOCATION_ERROR_MESSAGES: Record<CertificateRevocationErrorCode, string> = {
+  forbidden: "Only company administrators can revoke certificates.",
+  not_found: "Certificate not found.",
+  invalid_reason_code: "A valid revocation reason code is required.",
+  already_revoked: "This certificate has already been revoked.",
+  not_revocable: "Only currently issued certificates can be revoked.",
+  operation_in_progress: "A certificate operation for this employee and campaign is already in progress.",
+  lookup_failed: "The certificate could not be loaded.",
+  audit_unavailable: "The revocation could not be recorded, so the certificate was not revoked.",
+  revocation_failed: "The certificate could not be revoked and remains valid.",
+  revocation_state_unknown:
+    "The certificate's revocation status could not be confirmed. Manual administrator review is required.",
+  revoked_audit_incomplete: "The certificate was revoked, but its revocation audit record could not be written.",
+};
+
+// The message is fixed per code; underlying database errors are kept only as a
+// non-enumerable cause and never appear in the message.
+export class CertificateRevocationError extends Error {
+  readonly code: CertificateRevocationErrorCode;
+  readonly certificateId?: string;
+
+  constructor(code: CertificateRevocationErrorCode, details: { certificateId?: string } = {}, cause?: unknown) {
+    super(CERTIFICATE_REVOCATION_ERROR_MESSAGES[code], cause === undefined ? undefined : { cause });
+    this.name = "CertificateRevocationError";
+    this.code = code;
+    if (details.certificateId !== undefined) this.certificateId = details.certificateId;
+  }
+}
+
+export type RevocationConfirmation = "conditional_update" | "reread";
+
+// Lock key segment for certificates without a campaign. Campaign IDs are UUIDs, so it never
+// collides with a real campaign; issuance and reissue always lock with a campaign ID.
+const NO_CAMPAIGN_LOCK_KEY = "no-campaign";
+
+function reportRevocationIssue(error: unknown, failureScope: string, outcome: string) {
+  try {
+    reportServerError(error, { component: "certificates", operation: "revoke_certificate", failure_scope: failureScope, outcome });
+  } catch {
+    // Reporting must never replace the revocation outcome.
+  }
+}
+
+// A certificate in another company is indistinguishable from a missing one.
+async function loadRevocationCandidate(certificateId: string, companyId: string): Promise<CertificateRecord | null> {
+  try {
+    const { data, error } = await supabaseAdmin
+      .from("certificates")
+      .select(CERTIFICATE_COLUMNS)
+      .eq("id", certificateId)
+      .eq("company_id", companyId)
+      .maybeSingle();
+
+    if (error) throw error;
+    const record = (data as CertificateRecord | null) ?? null;
+    return record && record.company_id === companyId ? record : null;
+  } catch (error) {
+    reportRevocationIssue(error, "lookup", "lookup_failed");
+    throw new CertificateRevocationError("lookup_failed", {}, error);
+  }
+}
+
+// The stored status alone decides revocability. An issued certificate past expires_at is
+// still revocable: nothing moves issued certificates to "expired".
+function assertRevocable(certificate: CertificateRecord) {
+  if (certificate.status === "revoked") {
+    throw new CertificateRevocationError("already_revoked");
+  }
+  if (certificate.status !== "issued") {
+    throw new CertificateRevocationError("not_revocable");
+  }
+}
+
+// Revokes only while the certificate is still "issued". An error or zero-row response is
+// not trusted: the stored status is read back before deciding the outcome.
+async function applyRevocation(
+  certificate: CertificateRecord,
+  companyId: string
+): Promise<{ certificate: CertificateRecord; confirmedBy: RevocationConfirmation }> {
+  try {
+    const { data, error } = await supabaseAdmin
+      .from("certificates")
+      .update({ status: "revoked", updated_at: new Date().toISOString() })
+      .eq("id", certificate.id)
+      .eq("company_id", companyId)
+      .eq("status", "issued")
+      .select(CERTIFICATE_COLUMNS);
+    if (!error && Array.isArray(data) && data.length === 1) {
+      return { certificate: data[0] as CertificateRecord, confirmedBy: "conditional_update" };
+    }
+  } catch {
+    // Fall through to reading the persisted status.
+  }
+
+  let persisted: CertificateRecord | null = null;
+  try {
+    const { data, error } = await supabaseAdmin
+      .from("certificates")
+      .select(CERTIFICATE_COLUMNS)
+      .eq("id", certificate.id)
+      .eq("company_id", companyId)
+      .maybeSingle();
+    if (!error && data) {
+      persisted = data as CertificateRecord;
+    }
+  } catch {
+    persisted = null;
+  }
+
+  const details = { certificateId: certificate.id };
+
+  if (persisted?.status === "revoked") {
+    reportRevocationIssue(new Error("Certificate revocation was confirmed by re-read."), "revoke", "revoke_ambiguous_recovered");
+    return { certificate: persisted, confirmedBy: "reread" };
+  }
+
+  if (persisted?.status === "issued") {
+    reportRevocationIssue(new Error("Certificate could not be revoked."), "revoke", "revocation_failed");
+    throw new CertificateRevocationError("revocation_failed", details);
+  }
+
+  reportRevocationIssue(new Error("Certificate status could not be established."), "revoke", "revocation_state_unknown");
+  throw new CertificateRevocationError("revocation_state_unknown", details);
+}
+
+// Revokes an issued certificate. The actor must be the signed-in company administrator.
+// Every read and write is scoped to that administrator's company and runs under the shared
+// issuance lock, so a revocation never interleaves with issuance or reissue.
+export async function revokeCertificate(
+  certificateId: string,
+  adminActorId: string,
+  reasonCode: RevocationReasonCode
+): Promise<CertificateRecord> {
+  if (!isRevocationReasonCode(reasonCode)) {
+    throw new CertificateRevocationError("invalid_reason_code");
+  }
+
   const profile = await getCurrentProfile();
-
-  if (!profile || (profile.role !== "admin" && profile.role !== "super_admin")) {
-    throw new Error("Unauthorized");
+  if (
+    !profile ||
+    !profile.company_id ||
+    (profile.role !== "admin" && profile.role !== "super_admin") ||
+    profile.id !== adminActorId
+  ) {
+    throw new CertificateRevocationError("forbidden");
   }
+  const companyId: string = profile.company_id;
 
-  const { data: certificate } = await supabase
-    .from("certificates")
-    .select("id, company_id")
-    .eq("id", certificateId)
-    .eq("company_id", profile.company_id)
-    .single();
-
-  if (!certificate) {
-    throw new Error("Certificate not found.");
+  const preLock = await loadRevocationCandidate(certificateId, companyId);
+  if (!preLock) {
+    throw new CertificateRevocationError("not_found");
   }
+  assertRevocable(preLock);
 
-  const { data, error } = await supabase
-    .from("certificates")
-    .update({ status: "revoked", updated_at: new Date().toISOString() })
-    .eq("id", certificate.id)
-    .select("id, company_id, employee_id, campaign_id, certificate_number, issued_at, expires_at, status, verification_code, storage_path, created_at, updated_at")
-    .single();
+  try {
+    return await withCertificateIssuanceLock(
+      preLock.company_id,
+      preLock.employee_id,
+      preLock.campaign_id ?? NO_CAMPAIGN_LOCK_KEY,
+      async () => {
+        const current = await loadRevocationCandidate(certificateId, companyId);
+        if (!current) {
+          throw new CertificateRevocationError("not_found");
+        }
+        if (current.employee_id !== preLock.employee_id || current.campaign_id !== preLock.campaign_id) {
+          throw new CertificateRevocationError("not_revocable");
+        }
+        assertRevocable(current);
 
-  if (error) {
-    throw new Error(error.message);
+        const requested = await logAuditSafely(companyId, profile.id, "Certificate Revocation Requested", current.id, { reasonCode });
+        if (!requested) {
+          reportRevocationIssue(new Error("Revocation request audit write failed."), "audit", "audit_unavailable");
+          throw new CertificateRevocationError("audit_unavailable");
+        }
+
+        const revoked = await applyRevocation(current, companyId);
+
+        const audited = await logAuditSafely(companyId, profile.id, "Certificate Revoked", current.id, {
+          reasonCode,
+          revocationConfirmedBy: revoked.confirmedBy,
+        });
+        if (!audited) {
+          reportRevocationIssue(new Error("Revocation audit write failed."), "audit", "revoked_audit_incomplete");
+          throw new CertificateRevocationError("revoked_audit_incomplete", { certificateId: current.id });
+        }
+
+        return revoked.certificate;
+      }
+    );
+  } catch (error) {
+    if (error instanceof CertificateOperationInProgressError) {
+      throw new CertificateRevocationError("operation_in_progress", {}, error);
+    }
+    throw error;
   }
-
-  await logAudit(profile.company_id, profile.id, "Certificate Revoked", certificateId, { reason });
-  return data as CertificateRecord;
 }
 
 export const REISSUE_REASON_CODES = ["name_correction", "details_correction", "document_reissue", "other"] as const;
