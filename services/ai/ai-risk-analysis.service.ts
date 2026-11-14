@@ -1,8 +1,16 @@
 import { supabaseAdmin } from "@/lib/supabase/admin";
-import { getAIProvider } from "@/services/ai/ai-provider-factory";
 import { calculateRiskScore, determineRiskLevel } from "@/services/risk-analysis.service";
-import type { EmployeeRiskContext, RiskInsight } from "@/services/ai/ai-provider";
 
+/**
+ * Phase 8 Stage 1 (AI risk-insight containment): AI risk enrichment is disabled. This module no
+ * longer creates an AI provider or calls generateRiskInsight, whatever AI_PROVIDER or any other
+ * setting says, so no employee data is sent to an AI provider and no model text can reach an
+ * employee. There is deliberately no switch to turn it back on: re-enabling needs a separately
+ * approved stage that first adds usage recording, per-run call limits, a time budget, a spending
+ * limit or circuit breaker, handling of untracked usage on timeouts, a provider input without
+ * employee names or other identifiers, and admin-only display of any model output.
+ * (The name "AiEnriched" is kept so the scheduled workflow's architecture is unchanged.)
+ */
 export interface AiEnrichedRiskResult {
   employeeId: string;
   employeeName: string;
@@ -14,7 +22,6 @@ export interface AiEnrichedRiskResult {
   daysRemaining: number;
   riskScore: number;
   riskLevel: string;
-  aiInsight: RiskInsight | null;
 }
 
 type ParticipantRow = {
@@ -42,8 +49,8 @@ function daysUntil(dateStr: string | null): number {
 }
 
 /**
- * Fetches real campaign participant data from the database, calculates risk scores,
- * and enriches HIGH/CRITICAL entries with AI-generated narrative insights.
+ * Fetches real campaign participant data from the database and calculates each participant's
+ * deterministic risk score and level. No AI provider is involved (see the note above).
  */
 export async function getAiEnrichedRiskReport(companyId: string): Promise<AiEnrichedRiskResult[]> {
   const { data, error } = await supabaseAdmin
@@ -62,7 +69,6 @@ export async function getAiEnrichedRiskReport(companyId: string): Promise<AiEnri
     throw new Error("Failed to fetch campaign participants for risk analysis.");
   }
 
-  const provider = getAIProvider();
   const results: AiEnrichedRiskResult[] = [];
 
   for (const row of (data as unknown) as ParticipantRow[]) {
@@ -94,26 +100,6 @@ export async function getAiEnrichedRiskReport(companyId: string): Promise<AiEnri
     const riskScore = calculateRiskScore(riskInput);
     const riskLevel = determineRiskLevel(riskScore);
 
-    let aiInsight: RiskInsight | null = null;
-
-    if (riskLevel === "HIGH" || riskLevel === "CRITICAL") {
-      const context: EmployeeRiskContext = {
-        employeeName,
-        campaignName: campaign.name,
-        currentProgress,
-        daysRemaining,
-        missedMissions: riskInput.missedMissions,
-        completionVelocity: riskInput.completionVelocity,
-        riskScore,
-        riskLevel,
-      };
-
-      const insightResult = await provider.generateRiskInsight(context);
-      if (insightResult.success) {
-        aiInsight = insightResult.data;
-      }
-    }
-
     results.push({
       employeeId: row.employee_id,
       employeeName,
@@ -125,7 +111,6 @@ export async function getAiEnrichedRiskReport(companyId: string): Promise<AiEnri
       daysRemaining,
       riskScore,
       riskLevel,
-      aiInsight,
     });
   }
 

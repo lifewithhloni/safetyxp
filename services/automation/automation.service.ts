@@ -161,6 +161,17 @@ export async function processDailyMissions() {
   return { sent, processed, succeeded, failed, skipped, limitExceeded: records.length >= CRON_JOB_BATCH_LIMIT };
 }
 
+/**
+ * The employee "at risk" notification (Phase 8 Stage 1). The same fixed sentence the cron already
+ * sent when no AI text was available; the only variable is the campaign name an admin gave the
+ * campaign. HIGH and CRITICAL employees receive it alike; no AI output is ever used here.
+ */
+export const EMPLOYEE_AT_RISK_NOTIFICATION_TITLE = "Training risk detected";
+
+export function employeeAtRiskNotificationBody(campaignName: string) {
+  return `You are falling behind on ${campaignName}. Complete today's mission to get back on track.`;
+}
+
 export async function processRiskAlerts() {
   const { getAiEnrichedRiskReport } = await import("@/services/ai/ai-risk-analysis.service");
 
@@ -210,9 +221,9 @@ export async function processRiskAlerts() {
               userId: employee.employeeId,
               campaignId: employee.campaignId,
               riskLevel: employee.riskLevel,
-              title: "Training risk detected",
-              body: employee.aiInsight?.topRecommendation
-                ?? `You are falling behind on ${employee.campaignName}. Complete today's mission to get back on track.`,
+              title: EMPLOYEE_AT_RISK_NOTIFICATION_TITLE,
+              // Fixed wording only (Phase 8 Stage 1): never model-generated text.
+              body: employeeAtRiskNotificationBody(employee.campaignName),
               actionUrl: appUrl("/today"),
               email: employee.email,
             },

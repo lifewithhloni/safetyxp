@@ -82,7 +82,7 @@ jest.mock("@/services/automation/scheduler.service", () => ({
 import { supabaseAdmin } from "@/lib/supabase/admin";
 import { getAiEnrichedRiskReport } from "@/services/ai/ai-risk-analysis.service";
 import { queueNotificationEvent } from "@/services/notifications/notification-queue.service";
-import { processRiskAlerts } from "@/services/automation/automation.service";
+import { employeeAtRiskNotificationBody, processRiskAlerts } from "@/services/automation/automation.service";
 
 const HIGH_RISK_EMPLOYEE = {
   employeeId: "emp-001",
@@ -187,13 +187,17 @@ describe("processRiskAlerts — real AI data", () => {
     expect(allFromCalls.some((c) => c[0] === "companies")).toBe(true);
   });
 
-  it("uses aiInsight.topRecommendation in the notification body when available", async () => {
+  // Phase 8 Stage 1: previously the body used aiInsight.topRecommendation. Even when a report row
+  // still carries an AI insight, the employee receives only the fixed wording.
+  it("never uses aiInsight.topRecommendation in the notification body, even when a row carries one", async () => {
     makeDbMock();
     (getAiEnrichedRiskReport as ReturnType<typeof jest.fn>).mockResolvedValue([HIGH_RISK_EMPLOYEE]);
     await processRiskAlerts();
     const notificationCalls = (queueNotificationEvent as ReturnType<typeof jest.fn>).mock.calls;
     const employeeNotif = notificationCalls.find((c) => (c[0] as { eventType?: string })?.eventType === "EmployeeAtRisk");
-    expect((employeeNotif?.[0] as { payload?: { body?: string } })?.payload?.body).toContain("catch-up session");
+    const payload = (employeeNotif?.[0] as { payload?: Record<string, unknown> })?.payload;
+    expect(payload?.body).toBe(employeeAtRiskNotificationBody("Fire Safety"));
+    expect(JSON.stringify(payload)).not.toMatch(/catch-up session|Deadline will be missed|Jane is 15%/);
   });
 
   it("skips employees with no email gracefully", async () => {
