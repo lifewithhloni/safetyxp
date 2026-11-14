@@ -1,5 +1,6 @@
 "use client";
 
+import { useMemo, useState } from "react";
 import { usePathname } from "next/navigation";
 import { X, PanelLeftClose, ShieldCheck } from "lucide-react";
 import { adminNavigation } from "@/services/admin";
@@ -11,9 +12,92 @@ type SidebarProps = {
   onClose: () => void;
 };
 
+export const ADMIN_SIGN_OUT_ERROR = "We couldn't sign you out. Please try again.";
+
+/** Full page load, so no client-side state or cached admin pages survive the logout. */
+export function replaceWithLoginPage() {
+  window.location.replace("/login");
+}
+
+type AdminLogoutDependencies = {
+  /** The existing provider sign-out (useAuth().signOut); it rejects when sign-out fails. */
+  signOut: () => Promise<void>;
+  /** Full-page navigation to /login, called only after sign-out succeeds. */
+  navigateToLogin: () => void;
+  setSigningOut: (signingOut: boolean) => void;
+  setError: (message: string | null) => void;
+};
+
+/**
+ * Builds the administrator logout click handler. A second click while sign-out is pending does
+ * nothing. On failure the error is shown and the button is re-enabled; on success the button stays
+ * disabled while the browser leaves for /login.
+ */
+export function createAdminLogoutHandler({ signOut, navigateToLogin, setSigningOut, setError }: AdminLogoutDependencies) {
+  let pending = false;
+
+  return async function handleLogout() {
+    if (pending) return;
+    pending = true;
+    setSigningOut(true);
+    setError(null);
+
+    try {
+      await signOut();
+    } catch {
+      pending = false;
+      setSigningOut(false);
+      setError(ADMIN_SIGN_OUT_ERROR);
+      return;
+    }
+
+    navigateToLogin();
+  };
+}
+
+export function AdminLogoutButton({
+  isSigningOut,
+  error,
+  onLogout,
+}: {
+  isSigningOut: boolean;
+  error: string | null;
+  onLogout: () => void;
+}) {
+  return (
+    <>
+      {error ? (
+        <p role="alert" className="mt-4 text-xs text-rose-200">
+          {error}
+        </p>
+      ) : null}
+      <button
+        type="button"
+        onClick={onLogout}
+        disabled={isSigningOut}
+        className="mt-4 w-full rounded-xl border border-white/15 bg-transparent px-3 py-2 text-sm font-medium text-slate-200 transition hover:bg-white/10 hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
+      >
+        {isSigningOut ? "Signing out…" : "Logout"}
+      </button>
+    </>
+  );
+}
+
 export function Sidebar({ open, onClose }: SidebarProps) {
   const pathname = usePathname();
-  const { isLoading, user, company } = useAuth();
+  const { isLoading, user, company, signOut } = useAuth();
+  const [isSigningOut, setIsSigningOut] = useState(false);
+  const [signOutError, setSignOutError] = useState<string | null>(null);
+  const handleLogout = useMemo(
+    () =>
+      createAdminLogoutHandler({
+        signOut,
+        navigateToLogin: replaceWithLoginPage,
+        setSigningOut: setIsSigningOut,
+        setError: setSignOutError,
+      }),
+    [signOut],
+  );
   const hasProfile = Boolean(user?.companyId);
   const fullName = hasProfile && user ? user.fullName : isLoading ? "Loading profile" : "Profile unavailable";
   const initials = hasProfile && user
@@ -85,9 +169,7 @@ export function Sidebar({ open, onClose }: SidebarProps) {
           <div className="mt-4 rounded-xl bg-[#102a43] px-3 py-2.5 text-sm text-slate-300">
             <p className="truncate font-medium text-white">{companyName}</p>
           </div>
-          <button type="button" className="mt-4 w-full rounded-xl border border-white/15 bg-transparent px-3 py-2 text-sm font-medium text-slate-200 transition hover:bg-white/10 hover:text-white">
-            Logout
-          </button>
+          <AdminLogoutButton isSigningOut={isSigningOut} error={signOutError} onLogout={handleLogout} />
         </div>
       </aside>
     </>
