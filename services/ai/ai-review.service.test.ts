@@ -1,11 +1,13 @@
-// AI content review state transitions. Uses a small in-memory database that applies the same
-// eq filters as PostgREST and lets a test inject per-call faults or interleave a concurrent
-// write between the service's read and its conditional update.
+// AI content review through the transactional database function. Approval, rejection and
+// publication must go only through supabaseAdmin.rpc("review_generated_content"); the audit
+// lookup is the only other database access, and only when no database response was received.
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 
 const getCurrentProfile = jest.fn<() => Promise<unknown>>();
 const createServerSupabaseClient = jest.fn<() => Promise<unknown>>();
+const rpc = jest.fn<(name: string, args: Record<string, unknown>) => Promise<unknown>>();
 const supabaseAdminFrom = jest.fn<(table: string) => unknown>();
+const reportServerError = jest.fn();
 
 jest.mock("@/lib/supabase/server", () => ({
   createServerSupabaseClient,
@@ -14,8 +16,13 @@ jest.mock("@/lib/supabase/server", () => ({
 
 jest.mock("@/lib/supabase/admin", () => ({
   supabaseAdmin: {
+    rpc,
     from: supabaseAdminFrom,
   },
+}));
+
+jest.mock("@/lib/security/sentry-server", () => ({
+  reportServerError,
 }));
 
 import {
@@ -26,139 +33,52 @@ import {
   type AiReviewErrorCode,
 } from "./ai-review.service";
 
-type Row = Record<string, unknown>;
-type Call = {
-  client: "user" | "admin";
-  table: string;
-  op: "select" | "insert" | "update";
-  payload?: Row;
-  filters: Array<[string, unknown]>;
-  terminal: "await" | "single" | "maybeSingle";
-};
-// "error": fails without writing. "commit_then_error": writes, then reports an error.
-// "noop": reports success with zero rows and writes nothing. "throw": the call rejects.
-type Fault = "error" | "commit_then_error" | "noop" | "throw";
+const CONTENT_ID = "a3a20000-0000-4000-8000-000000000101";
+const COMPANY_ID = "a3a20000-0000-4000-8000-00000000c0a1";
+const ADMIN_PROFILE = { id: "a3a20000-0000-4000-8000-0000000000a1", company_id: COMPANY_ID, role: "admin" };
+const HASH = "0123456789abcdef".repeat(4);
+const REVIEW_ID = "a3a20000-0000-4000-8000-00000000beef";
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const ALLOWED_SENTRY_KEYS = new Set(["component", "operation", "failure_scope", "outcome", "error_code"]);
 
-const COMPANY_ID = "company-a";
-const OTHER_COMPANY_ID = "company-b";
-const CONTENT_ID = "content-123";
-const ADMIN_PROFILE = { id: "admin-1", company_id: COMPANY_ID, role: "admin" };
+type AuditEvent = { user_id: string | null; entity_id: string; action: string; metadata: Record<string, unknown> };
+let auditEvents: AuditEvent[];
+let auditFault: "error" | "throw" | undefined;
+let auditFilters: Array<[string, unknown]>;
 
-let db: Record<string, Row[]>;
-let calls: Call[];
-let faultHook: (call: Call) => Fault | undefined;
-let beforeUpdate: (() => void) | undefined;
-
-function result(call: Call, rows: Row[], error?: { code: string; message: string }) {
-  if (error) return { data: null, error };
-  if (call.terminal === "await") return { data: rows, error: null };
-  if (rows.length === 1) return { data: rows[0], error: null };
-  if (rows.length === 0 && call.terminal === "maybeSingle") return { data: null, error: null };
-  return { data: null, error: { code: "PGRST116", message: "JSON object requested, multiple (or no) rows returned" } };
-}
-
-function execute(call: Call) {
-  calls.push(call);
-  if (call.op === "update") {
-    beforeUpdate?.();
-    beforeUpdate = undefined;
-  }
-  const fault = faultHook(call);
-  if (fault === "throw") throw new Error("network reset");
-  const dbError = { code: "57014", message: "canceling statement due to statement timeout" };
-  if (fault === "error") return result(call, [], dbError);
-  if (fault === "noop") return result(call, []);
-
-  const table = (db[call.table] ??= []);
-  const matches = (row: Row) => call.filters.every(([column, value]) => row[column] === value);
-  let rows: Row[];
-  if (call.op === "insert") {
-    table.push({ ...(call.payload as Row) });
-    rows = [{ ...(call.payload as Row) }];
-  } else if (call.op === "update") {
-    rows = [];
-    for (const row of table) {
-      if (matches(row)) {
-        Object.assign(row, call.payload);
-        rows.push({ id: row.id, status: row.status });
-      }
-    }
-  } else {
-    rows = table.filter(matches).map((row) => ({ ...row }));
-  }
-  if (fault === "commit_then_error") return result(call, [], dbError);
-  return result(call, rows);
-}
-
-function createBuilder(client: Call["client"], table: string) {
-  const call: Call = { client, table, op: "select", filters: [], terminal: "await" };
-  const settle = () => {
-    try {
-      return Promise.resolve(execute(call));
-    } catch (error) {
-      return Promise.reject(error);
-    }
-  };
+function auditBuilder() {
+  const filters: Array<[string, unknown]> = [];
   const builder = {
     select: () => builder,
-    insert: (payload: Row) => {
-      call.op = "insert";
-      call.payload = payload;
-      return settle();
-    },
-    update: (payload: Row) => {
-      call.op = "update";
-      call.payload = payload;
-      return builder;
-    },
     eq: (column: string, value: unknown) => {
-      call.filters.push([column, value]);
+      filters.push([column, value]);
       return builder;
     },
-    single: () => {
-      call.terminal = "single";
-      return settle();
+    maybeSingle: async () => {
+      auditFilters = filters;
+      if (auditFault === "throw") throw new Error("network reset");
+      if (auditFault === "error") return { data: null, error: { code: "57014", message: "timeout" } };
+      const requestId = filters.find(([column]) => column === "metadata->>requestId")?.[1];
+      const matches = auditEvents.filter((event) => event.metadata.requestId === requestId);
+      return { data: matches[0] ?? null, error: null };
     },
-    maybeSingle: () => {
-      call.terminal = "maybeSingle";
-      return settle();
-    },
-    then: (onFulfilled: (value: unknown) => unknown, onRejected?: (reason: unknown) => unknown) =>
-      settle().then(onFulfilled, onRejected),
   };
   return builder;
 }
 
-function contentRow(overrides: Row = {}): Row {
-  return {
-    id: CONTENT_ID,
-    company_id: COMPANY_ID,
-    policy_id: "policy-1",
-    campaign_id: "campaign-1",
-    content_type: "lessons",
-    content: { version: 1 },
-    status: "UNDER_REVIEW",
-    source_document_id: "doc-1",
-    created_by: "admin-0",
-    updated_at: "2025-01-01T00:00:00.000Z",
-    ...overrides,
-  };
+function rpcArgs(call = 0) {
+  return rpc.mock.calls[call]?.[1] as Record<string, unknown>;
 }
 
-function stored() {
-  return db.generated_content.find((row) => row.id === CONTENT_ID) as Row;
+function success(status: string, overrides: Record<string, unknown> = {}) {
+  return async (_name: string, args: Record<string, unknown>) => ({
+    data: { status, reviewId: status === "PUBLISHED" ? null : REVIEW_ID, contentSha256: HASH, requestId: args.p_request_id, replayed: false, ...overrides },
+    error: null,
+  });
 }
 
-function contentUpdates() {
-  return calls.filter((call) => call.table === "generated_content" && call.op === "update");
-}
-
-function isContentUpdate(call: Call) {
-  return call.table === "generated_content" && call.op === "update";
-}
-
-function isReadBack(call: Call) {
-  return call.table === "generated_content" && call.op === "select" && calls.some(isContentUpdate);
+function rpcError(code: string, message: string, details: string | null = null) {
+  return async () => ({ data: null, error: { code, message, details, hint: null } });
 }
 
 async function expectReviewError(promise: Promise<unknown>, code: AiReviewErrorCode) {
@@ -173,326 +93,410 @@ async function expectReviewError(promise: Promise<unknown>, code: AiReviewErrorC
   return error as AiReviewError;
 }
 
-const actions = {
-  approve: () => approveGeneratedContent(CONTENT_ID, "Looks good"),
-  reject: () => rejectGeneratedContent(CONTENT_ID, "Needs rewrite"),
-  publish: () => publishGeneratedContent(CONTENT_ID),
-};
+const approve = (input: unknown = { expectedContentSha256: HASH }) => approveGeneratedContent(CONTENT_ID, input as never);
+const reject = (input: unknown = { expectedContentSha256: HASH, notes: "Needs rework" }) => rejectGeneratedContent(CONTENT_ID, input as never);
+const publish = () => publishGeneratedContent(CONTENT_ID);
 
 beforeEach(() => {
   jest.clearAllMocks();
-  calls = [];
-  faultHook = () => undefined;
-  beforeUpdate = undefined;
-  db = { generated_content: [contentRow()], content_reviews: [] };
-
+  auditEvents = [];
+  auditFault = undefined;
+  auditFilters = [];
   getCurrentProfile.mockResolvedValue(ADMIN_PROFILE);
-  createServerSupabaseClient.mockImplementation(async () => ({ from: (table: string) => createBuilder("user", table) }));
-  supabaseAdminFrom.mockImplementation((table: string) => createBuilder("admin", table));
+  supabaseAdminFrom.mockImplementation(() => auditBuilder());
+  rpc.mockImplementation(success("APPROVED"));
 });
 
-describe("approval", () => {
-  it("approves UNDER_REVIEW content and records the review exactly as before", async () => {
-    await expect(approveGeneratedContent(CONTENT_ID, "Looks good")).resolves.toEqual({ id: CONTENT_ID, status: "APPROVED" });
+describe("transactional RPC arguments", () => {
+  it("approves through review_generated_content with the verified actor, lowercase hash and trimmed notes", async () => {
+    const outcome = await approve({ expectedContentSha256: HASH.toUpperCase(), notes: "  Looks good  " });
 
-    expect(stored().status).toBe("APPROVED");
-    const [update] = contentUpdates();
-    expect(update.client).toBe("user");
-    expect(update.payload).toEqual({ status: "APPROVED", updated_at: expect.any(String) });
-    expect(db.content_reviews).toEqual([{
-      generated_content_id: CONTENT_ID,
-      reviewer_id: ADMIN_PROFILE.id,
-      status: "approved",
-      notes: "Looks good",
-      reviewed_at: expect.any(String),
-    }]);
+    expect(rpc).toHaveBeenCalledTimes(1);
+    expect(rpc.mock.calls[0][0]).toBe("review_generated_content");
+    expect(rpcArgs()).toEqual({
+      p_content_id: CONTENT_ID,
+      p_actor_id: ADMIN_PROFILE.id,
+      p_action: "approve",
+      p_expected_sha256: HASH,
+      p_notes: "Looks good",
+      p_request_id: expect.stringMatching(UUID_V4),
+    });
+    expect(outcome).toEqual({
+      contentId: CONTENT_ID,
+      status: "APPROVED",
+      reviewId: REVIEW_ID,
+      contentSha256: HASH,
+      requestId: rpcArgs().p_request_id,
+      confirmedBy: "transaction",
+    });
   });
 
-  it.each([["REJECTED"], ["APPROVED"], ["PUBLISHED"], ["AI_GENERATED"], ["READY_FOR_REVIEW"], ["FAILED"]])(
-    "refuses to approve %s content without updating or recording a review",
-    async (status) => {
-      db.generated_content = [contentRow({ status })];
+  it("sends NULL approval notes when none, or only spaces, are supplied", async () => {
+    await approve({ expectedContentSha256: HASH });
+    await approve({ expectedContentSha256: HASH, notes: null });
+    await approve({ expectedContentSha256: HASH, notes: "    " });
 
-      const error = await expectReviewError(actions.approve(), "invalid_transition");
+    expect(rpc.mock.calls.map(([, args]) => args.p_notes)).toEqual([null, null, null]);
+  });
 
-      expect(error.currentStatus).toBe(status);
-      expect(contentUpdates()).toEqual([]);
-      expect(db.content_reviews).toEqual([]);
-      expect(stored().status).toBe(status);
+  it("rejects through the function with required notes", async () => {
+    rpc.mockImplementation(success("REJECTED"));
+
+    const outcome = await reject({ expectedContentSha256: HASH, notes: " Needs rework " });
+
+    expect(rpcArgs()).toEqual({
+      p_content_id: CONTENT_ID,
+      p_actor_id: ADMIN_PROFILE.id,
+      p_action: "reject",
+      p_expected_sha256: HASH,
+      p_notes: "Needs rework",
+      p_request_id: expect.stringMatching(UUID_V4),
+    });
+    expect(outcome.status).toBe("REJECTED");
+  });
+
+  it("publishes with NULL expected hash and NULL notes", async () => {
+    rpc.mockImplementation(success("PUBLISHED"));
+
+    const outcome = await publish();
+
+    expect(rpcArgs()).toEqual({
+      p_content_id: CONTENT_ID,
+      p_actor_id: ADMIN_PROFILE.id,
+      p_action: "publish",
+      p_expected_sha256: null,
+      p_notes: null,
+      p_request_id: expect.stringMatching(UUID_V4),
+    });
+    expect(outcome).toEqual(expect.objectContaining({ status: "PUBLISHED", reviewId: null, confirmedBy: "transaction" }));
+  });
+
+  it("generates a fresh random request ID for every operation", async () => {
+    await approve();
+    await approve();
+    rpc.mockImplementation(success("PUBLISHED"));
+    await publish();
+
+    const ids = rpc.mock.calls.map(([, args]) => args.p_request_id);
+    expect(ids.every((id) => UUID_V4.test(String(id)))).toBe(true);
+    expect(new Set(ids).size).toBe(3);
+  });
+
+  it("ignores client-supplied actor, company and request fields", async () => {
+    await approve({
+      expectedContentSha256: HASH,
+      actorId: "attacker",
+      p_actor_id: "attacker",
+      companyId: "other-company",
+      requestId: "a3a20000-0000-4000-8000-00000000dead",
+    });
+
+    expect(rpcArgs().p_actor_id).toBe(ADMIN_PROFILE.id);
+    expect(rpcArgs().p_request_id).not.toBe("a3a20000-0000-4000-8000-00000000dead");
+    expect(Object.keys(rpcArgs()).sort()).toEqual(
+      ["p_action", "p_actor_id", "p_content_id", "p_expected_sha256", "p_notes", "p_request_id"]
+    );
+  });
+});
+
+describe("no direct writes", () => {
+  it.each([
+    ["approve", () => approve(), "APPROVED"],
+    ["reject", () => reject(), "REJECTED"],
+    ["publish", () => publish(), "PUBLISHED"],
+  ] as Array<[string, () => Promise<unknown>, string]>)(
+    "%s never updates content, inserts reviews or writes audit events itself",
+    async (_label, action, status) => {
+      rpc.mockImplementation(success(status));
+
+      await action();
+
+      expect(rpc).toHaveBeenCalledTimes(1);
+      expect(supabaseAdminFrom).not.toHaveBeenCalled();
+      expect(createServerSupabaseClient).not.toHaveBeenCalled();
     }
   );
 });
 
-describe("rejection", () => {
-  it("rejects UNDER_REVIEW content and records the review", async () => {
-    await expect(rejectGeneratedContent(CONTENT_ID, "Needs rewrite")).resolves.toEqual({ id: CONTENT_ID, status: "REJECTED" });
+describe("input validation before the database", () => {
+  it.each([
+    ["a missing input object", undefined],
+    ["the old string-notes call", "Looks good"],
+    ["a missing hash", {}],
+    ["a non-string hash", { expectedContentSha256: 42 }],
+    ["a short hash", { expectedContentSha256: "abc123" }],
+    ["a 65-character hash", { expectedContentSha256: `${HASH}a` }],
+    ["a non-hex hash", { expectedContentSha256: "g".repeat(64) }],
+    ["a hash with surrounding spaces", { expectedContentSha256: ` ${HASH} ` }],
+  ])("refuses approval and rejection with %s as invalid_content_hash", async (_label, input) => {
+    await expectReviewError(approveGeneratedContent(CONTENT_ID, input as never), "invalid_content_hash");
+    await expectReviewError(rejectGeneratedContent(CONTENT_ID, input as never), "invalid_content_hash");
 
-    expect(stored().status).toBe("REJECTED");
-    expect(db.content_reviews).toEqual([expect.objectContaining({
-      generated_content_id: CONTENT_ID,
-      reviewer_id: ADMIN_PROFILE.id,
-      status: "rejected",
-      notes: "Needs rewrite",
-    })]);
+    expect(rpc).not.toHaveBeenCalled();
   });
 
-  it.each([["REJECTED"], ["APPROVED"], ["PUBLISHED"], ["AI_GENERATED"]])(
-    "refuses to reject %s content without updating or recording a review",
-    async (status) => {
-      db.generated_content = [contentRow({ status })];
+  it.each([
+    ["missing", { expectedContentSha256: HASH }],
+    ["null", { expectedContentSha256: HASH, notes: null }],
+    ["empty", { expectedContentSha256: HASH, notes: "" }],
+    ["spaces only", { expectedContentSha256: HASH, notes: "     " }],
+  ])("requires rejection notes (%s)", async (_label, input) => {
+    await expectReviewError(reject(input), "notes_required");
 
-      const error = await expectReviewError(actions.reject(), "invalid_transition");
-
-      expect(error.currentStatus).toBe(status);
-      expect(contentUpdates()).toEqual([]);
-      expect(db.content_reviews).toEqual([]);
-      expect(stored().status).toBe(status);
-    }
-  );
-});
-
-describe("publishing", () => {
-  it("publishes APPROVED content without recording a review", async () => {
-    db.generated_content = [contentRow({ status: "APPROVED" })];
-
-    await expect(publishGeneratedContent(CONTENT_ID)).resolves.toEqual({ id: CONTENT_ID, status: "PUBLISHED" });
-
-    expect(stored().status).toBe("PUBLISHED");
-    expect(db.content_reviews).toEqual([]);
+    expect(rpc).not.toHaveBeenCalled();
   });
 
-  it.each([["UNDER_REVIEW"], ["REJECTED"], ["PUBLISHED"], ["AI_GENERATED"], ["FAILED"]])(
-    "refuses to publish %s content without updating",
-    async (status) => {
-      db.generated_content = [contentRow({ status })];
+  it("trims only spaces, like btrim in the database function", async () => {
+    rpc.mockImplementation(success("REJECTED"));
 
-      const error = await expectReviewError(actions.publish(), "invalid_transition");
+    await reject({ expectedContentSha256: HASH, notes: "\tNeeds rework\n" });
 
-      expect(error.currentStatus).toBe(status);
-      expect(contentUpdates()).toEqual([]);
-      expect(stored().status).toBe(status);
-    }
-  );
-
-  it("refuses to publish rejected content even after a second approval attempt", async () => {
-    db.generated_content = [contentRow({ status: "REJECTED" })];
-
-    await expectReviewError(actions.approve(), "invalid_transition");
-    await expectReviewError(actions.publish(), "invalid_transition");
-
-    expect(stored().status).toBe("REJECTED");
-  });
-});
-
-describe("conditional updates and concurrency", () => {
-  const conditionalCases: Array<[keyof typeof actions, string]> = [
-    ["approve", "UNDER_REVIEW"],
-    ["reject", "UNDER_REVIEW"],
-    ["publish", "APPROVED"],
-  ];
-
-  it.each(conditionalCases)("%s updates conditionally on ID, company and the expected status", async (action, from) => {
-    db.generated_content = [contentRow({ status: from })];
-
-    await actions[action]();
-
-    const [update] = contentUpdates();
-    expect(update.filters).toEqual([
-      ["id", CONTENT_ID],
-      ["company_id", COMPANY_ID],
-      ["status", from],
-    ]);
+    expect(rpcArgs().p_notes).toBe("\tNeeds rework\n");
   });
 
-  it("never publishes after a concurrent rejection between the read and the update", async () => {
-    db.generated_content = [contentRow({ status: "APPROVED" })];
-    beforeUpdate = () => {
-      stored().status = "REJECTED";
-    };
+  it("accepts exactly 2,000 characters, counted as code points like char_length", async () => {
+    await approve({ expectedContentSha256: HASH, notes: "x".repeat(2000) });
+    await approve({ expectedContentSha256: HASH, notes: "😀".repeat(2000) });
 
-    const error = await expectReviewError(actions.publish(), "conflict");
-
-    expect(error.currentStatus).toBe("REJECTED");
-    expect(stored().status).toBe("REJECTED");
+    expect(rpc).toHaveBeenCalledTimes(2);
   });
 
-  it("returns conflict when a concurrent approval wins, without recording a second review", async () => {
-    beforeUpdate = () => {
-      stored().status = "APPROVED";
-    };
+  it.each([
+    ["2,001 characters", "x".repeat(2001)],
+    ["2,001 astral characters", "😀".repeat(2001)],
+    ["2,001 characters that trim to fewer", ` ${"x".repeat(1999)} `.padEnd(2001, " ")],
+  ])("refuses notes of %s as notes_too_long", async (_label, notes) => {
+    await expectReviewError(approve({ expectedContentSha256: HASH, notes }), "notes_too_long");
+    await expectReviewError(reject({ expectedContentSha256: HASH, notes }), "notes_too_long");
 
-    const error = await expectReviewError(actions.approve(), "conflict");
-
-    expect(error.currentStatus).toBe("APPROVED");
-    expect(db.content_reviews).toEqual([]);
+    expect(rpc).not.toHaveBeenCalled();
   });
 
-  it("returns conflict when a concurrent rejection wins an approval", async () => {
-    beforeUpdate = () => {
-      stored().status = "REJECTED";
-    };
+  it("refuses non-string notes as invalid_request", async () => {
+    await expectReviewError(approve({ expectedContentSha256: HASH, notes: 7 }), "invalid_request");
 
-    await expectReviewError(actions.approve(), "conflict");
-
-    expect(stored().status).toBe("REJECTED");
-    expect(db.content_reviews).toEqual([]);
+    expect(rpc).not.toHaveBeenCalled();
   });
 
-  it("does not report success when the conditional update affects no row", async () => {
-    faultHook = (call) => (isContentUpdate(call) ? "noop" : undefined);
+  it.each([["not-a-uuid"], [""], [`${CONTENT_ID}x`]])("returns not_found for a malformed content ID %s without calling the database", async (id) => {
+    await expectReviewError(approveGeneratedContent(id, { expectedContentSha256: HASH }), "not_found");
+    await expectReviewError(publishGeneratedContent(id), "not_found");
 
-    const error = await expectReviewError(actions.approve(), "update_failed");
-
-    expect(error.currentStatus).toBe("UNDER_REVIEW");
-    expect(stored().status).toBe("UNDER_REVIEW");
-    expect(db.content_reviews).toEqual([]);
-  });
-
-  it.each([["commit_then_error"], ["throw-after-commit"]])(
-    "confirms the transition by read-back when the update reports %s but committed",
-    async (mode) => {
-      db.generated_content = [contentRow({ status: "APPROVED" })];
-      faultHook = (call) => {
-        if (!isContentUpdate(call)) return undefined;
-        if (mode === "commit_then_error") return "commit_then_error";
-        stored().status = "PUBLISHED";
-        return "throw";
-      };
-
-      await expect(actions.publish()).resolves.toEqual({ id: CONTENT_ID, status: "PUBLISHED" });
-    }
-  );
-
-  it("records the review when an approval is confirmed by read-back", async () => {
-    faultHook = (call) => (isContentUpdate(call) ? "commit_then_error" : undefined);
-
-    await expect(actions.approve()).resolves.toEqual({ id: CONTENT_ID, status: "APPROVED" });
-
-    expect(db.content_reviews).toHaveLength(1);
-  });
-
-  it.each([["error"], ["throw"]])(
-    "returns update_failed, not invalid_transition, for a genuine database %s that left the status unchanged",
-    async (fault) => {
-      db.generated_content = [contentRow({ status: "APPROVED" })];
-      faultHook = (call) => (isContentUpdate(call) ? (fault as Fault) : undefined);
-
-      const error = await expectReviewError(actions.publish(), "update_failed");
-
-      expect(error.message).not.toContain("statement timeout");
-      expect(stored().status).toBe("APPROVED");
-    }
-  );
-
-  it("returns conflict when the read-back after an ambiguous update shows a different status", async () => {
-    db.generated_content = [contentRow({ status: "APPROVED" })];
-    faultHook = (call) => {
-      if (!isContentUpdate(call)) return undefined;
-      stored().status = "REJECTED";
-      return "error";
-    };
-
-    const error = await expectReviewError(actions.publish(), "conflict");
-
-    expect(error.currentStatus).toBe("REJECTED");
-  });
-
-  it.each([["error"], ["throw"]])("returns state_unknown when an ambiguous update cannot be read back (%s)", async (fault) => {
-    db.generated_content = [contentRow({ status: "APPROVED" })];
-    faultHook = (call) => {
-      if (isContentUpdate(call)) return "commit_then_error";
-      if (isReadBack(call)) return fault as Fault;
-      return undefined;
-    };
-
-    await expectReviewError(actions.publish(), "state_unknown");
-  });
-
-  it("returns update_failed when an unapplied update cannot be read back", async () => {
-    faultHook = (call) => {
-      if (isContentUpdate(call)) return "noop";
-      if (isReadBack(call)) return "error";
-      return undefined;
-    };
-
-    await expectReviewError(actions.approve(), "update_failed");
-  });
-
-  it("returns not_found when the content disappears before the update", async () => {
-    beforeUpdate = () => {
-      db.generated_content = [];
-    };
-
-    await expectReviewError(actions.approve(), "not_found");
-
-    expect(db.content_reviews).toEqual([]);
-  });
-
-  it.each([["error"], ["throw"]])("returns lookup_failed, not not_found, when the initial read reports %s", async (fault) => {
-    faultHook = (call) => (call.table === "generated_content" && call.op === "select" ? (fault as Fault) : undefined);
-
-    const error = await expectReviewError(actions.approve(), "lookup_failed");
-
-    expect(error.message).not.toContain("statement timeout");
-    expect(contentUpdates()).toEqual([]);
+    expect(rpc).not.toHaveBeenCalled();
   });
 });
 
 describe("authorisation and company scope", () => {
   it.each([
+    ["no signed-in profile", null],
     ["an employee", { id: "employee-1", company_id: COMPANY_ID, role: "employee" }],
     ["an admin without a company", { id: "admin-1", company_id: null, role: "admin" }],
-    ["no signed-in profile", null],
   ])("forbids %s from every review action before any database call", async (_label, profile) => {
     getCurrentProfile.mockResolvedValue(profile);
 
-    for (const action of Object.values(actions)) {
+    for (const action of [() => approve(), () => reject(), () => publish()]) {
       const error = await expectReviewError(action(), "forbidden");
       expect(error.message).toBe("Forbidden");
     }
 
-    expect(createServerSupabaseClient).not.toHaveBeenCalled();
-    expect(calls).toEqual([]);
-    expect(stored().status).toBe("UNDER_REVIEW");
+    expect(rpc).not.toHaveBeenCalled();
+    expect(supabaseAdminFrom).not.toHaveBeenCalled();
   });
 
-  it("accepts a super_admin", async () => {
-    getCurrentProfile.mockResolvedValue({ id: "super-1", company_id: COMPANY_ID, role: "super_admin" });
+  it("accepts a super_admin and passes their own ID", async () => {
+    getCurrentProfile.mockResolvedValue({ id: "a3a20000-0000-4000-8000-00000000005a", company_id: COMPANY_ID, role: "super_admin" });
 
-    await expect(actions.approve()).resolves.toEqual({ id: CONTENT_ID, status: "APPROVED" });
+    await approve();
+
+    expect(rpcArgs().p_actor_id).toBe("a3a20000-0000-4000-8000-00000000005a");
   });
 
-  it.each(Object.keys(actions))("returns not_found for another company's content on %s and never updates it", async (action) => {
-    db.generated_content = [contentRow({ company_id: OTHER_COMPANY_ID, status: action === "publish" ? "APPROVED" : "UNDER_REVIEW" })];
+  it("returns not_found when the function finds no content in the actor's company", async () => {
+    rpc.mockImplementation(rpcError("P0001", "not_found"));
 
-    await expectReviewError(actions[action as keyof typeof actions](), "not_found");
+    await expectReviewError(approve(), "not_found");
 
-    expect(calls[0].filters).toEqual([["id", CONTENT_ID], ["company_id", COMPANY_ID]]);
-    expect(contentUpdates()).toEqual([]);
-    expect(db.content_reviews).toEqual([]);
+    expect(reportServerError).not.toHaveBeenCalled();
   });
 
-  it("scopes every content read and write to the signed-in admin's company", async () => {
-    await actions.approve();
+  it("returns forbidden when the function's in-transaction actor check fails", async () => {
+    rpc.mockImplementation(rpcError("P0001", "forbidden"));
 
-    for (const call of calls.filter((entry) => entry.table === "generated_content")) {
-      expect(call.filters).toContainEqual(["company_id", COMPANY_ID]);
-    }
+    const error = await expectReviewError(publish(), "forbidden");
+
+    expect(error.message).toBe("Forbidden");
   });
 });
 
-describe("review records", () => {
-  it("records only the required identifiers and state, without leaking content payload details", async () => {
-    db.generated_content = [contentRow({ content: { version: 2, sourceText: "secret source text", stuff: "do not leak" } })];
+describe("RPC error mapping", () => {
+  const mapping: Array<[string, AiReviewErrorCode, boolean]> = [
+    ["invalid_request", "invalid_request", true],
+    ["invalid_action", "invalid_request", true],
+    ["forbidden", "forbidden", false],
+    ["not_found", "not_found", false],
+    ["invalid_transition", "invalid_transition", false],
+    ["invalid_content_hash", "invalid_content_hash", true],
+    ["content_changed", "content_changed", false],
+    ["approval_hash_missing", "approval_hash_missing", false],
+    ["notes_required", "notes_required", false],
+    ["notes_too_long", "notes_too_long", false],
+    ["notes_not_allowed", "notes_not_allowed", true],
+    ["request_id_conflict", "request_id_conflict", true],
+    ["transition_failed", "review_failed", true],
+  ];
 
-    await approveGeneratedContent(CONTENT_ID, "Audit clean");
+  it.each(mapping)("maps %s to %s with a fixed message and no audit lookup", async (dbCode, code, reported) => {
+    rpc.mockImplementation(rpcError("P0001", dbCode));
 
-    const [payload] = db.content_reviews;
-    expect(Object.keys(payload)).toEqual(["generated_content_id", "reviewer_id", "status", "notes", "reviewed_at"]);
-    expect(payload.reviewer_id).toBe(ADMIN_PROFILE.id);
-    expect(JSON.stringify(payload)).not.toContain("sourceText");
-    expect(JSON.stringify(payload)).not.toContain(COMPANY_ID);
-    expect(JSON.stringify(payload)).not.toContain("secret source text");
+    const error = await expectReviewError(approve(), code);
+
+    expect(error.message).not.toContain(dbCode === code ? "P0001" : dbCode);
+    expect(supabaseAdminFrom).not.toHaveBeenCalled();
+    expect(reportServerError).toHaveBeenCalledTimes(reported ? 1 : 0);
+  });
+
+  it("carries the current status from invalid_transition details", async () => {
+    rpc.mockImplementation(rpcError("P0001", "invalid_transition", "REJECTED"));
+
+    const error = await expectReviewError(publish(), "invalid_transition");
+
+    expect(error.currentStatus).toBe("REJECTED");
+  });
+
+  it.each([
+    ["an unrecognised P0001 message", "P0001", "generated_content_immutable"],
+    ["a prototype key as the message", "P0001", "constructor"],
+    ["permission denied", "42501", "permission denied for function review_generated_content"],
+    ["a missing function", "PGRST202", "Could not find the function public.review_generated_content"],
+    ["a statement timeout", "57014", "canceling statement due to statement timeout"],
+  ])("maps %s to review_failed without exposing it, reporting it, or claiming success", async (_label, code, message) => {
+    rpc.mockImplementation(rpcError(code, message));
+
+    const error = await expectReviewError(approve(), "review_failed");
+
+    expect(error.message).toBe("The review action could not be completed. Nothing was changed.");
+    expect(error.message).not.toContain(message);
+    expect(supabaseAdminFrom).not.toHaveBeenCalled();
+    expect(reportServerError).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ outcome: "review_failed" }));
+  });
+});
+
+describe("replayed and unanswered operations", () => {
+  it("reports a replayed response as the original outcome without querying current status", async () => {
+    rpc.mockImplementation(success("APPROVED", { replayed: true }));
+
+    const outcome = await approve();
+
+    expect(outcome.confirmedBy).toBe("replay");
+    expect(outcome.status).toBe("APPROVED");
+    expect(supabaseAdminFrom).not.toHaveBeenCalled();
+  });
+
+  it("does not accept a response whose status does not match the requested action", async () => {
+    rpc.mockImplementation(success("PUBLISHED"));
+
+    await expectReviewError(approve(), "state_unknown");
+  });
+
+  function committedEvent(args: Record<string, unknown>, overrides: Partial<AuditEvent> = {}): AuditEvent {
+    return {
+      user_id: ADMIN_PROFILE.id,
+      entity_id: CONTENT_ID,
+      action: "Generated Content Approved",
+      metadata: { requestId: args.p_request_id, toStatus: "APPROVED", contentSha256: HASH, reviewId: REVIEW_ID },
+      ...overrides,
+    };
+  }
+
+  it.each([
+    ["a response with no database error code", async (_name: string, args: Record<string, unknown>) => {
+      auditEvents.push(committedEvent(args));
+      return { data: null, error: { code: "", message: "TypeError: fetch failed", details: null, hint: null } };
+    }],
+    ["a thrown call after the transaction committed", async (_name: string, args: Record<string, unknown>) => {
+      auditEvents.push(committedEvent(args));
+      throw new Error("socket hang up");
+    }],
+    ["a malformed success response", async (_name: string, args: Record<string, unknown>) => {
+      auditEvents.push(committedEvent(args));
+      return { data: "unexpected", error: null };
+    }],
+  ])("confirms %s only through this request's audit event", async (_label, implementation) => {
+    rpc.mockImplementation(implementation as never);
+
+    const outcome = await approve();
+
+    expect(outcome).toEqual({
+      contentId: CONTENT_ID,
+      status: "APPROVED",
+      reviewId: REVIEW_ID,
+      contentSha256: HASH,
+      requestId: rpcArgs().p_request_id,
+      confirmedBy: "audit_lookup",
+    });
+    expect(supabaseAdminFrom).toHaveBeenCalledWith("audit_logs");
+    expect(auditFilters).toEqual([
+      ["entity_type", "generated_content"],
+      ["metadata->>requestId", rpcArgs().p_request_id],
+    ]);
+    expect(reportServerError).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ outcome: "ambiguous_confirmed_by_audit" }));
+  });
+
+  it("returns state_unknown, never success, when no audit event exists for the request", async () => {
+    rpc.mockImplementation(async () => ({ data: null, error: { message: "fetch failed", details: null, hint: null } }));
+
+    const error = await expectReviewError(approve(), "state_unknown");
+
+    expect(error.message).toBe("The outcome of the review action could not be confirmed.");
+    expect(reportServerError).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ outcome: "state_unknown" }));
+  });
+
+  it.each([
+    ["another actor", { user_id: "a3a20000-0000-4000-8000-0000000000a2" }],
+    ["other content", { entity_id: "a3a20000-0000-4000-8000-000000000999" }],
+    ["another action", { action: "Generated Content Rejected" }],
+  ])("does not treat an audit event for %s as proof", async (_label, overrides) => {
+    rpc.mockImplementation(async (_name: string, args: Record<string, unknown>) => {
+      auditEvents.push(committedEvent(args, overrides));
+      throw new Error("socket hang up");
+    });
+
+    await expectReviewError(approve(), "state_unknown");
+  });
+
+  it.each([["error"], ["throw"]] as Array<["error" | "throw"]>)("returns state_unknown when the audit lookup itself fails (%s)", async (fault) => {
+    auditFault = fault;
+    rpc.mockImplementation(async () => {
+      throw new Error("socket hang up");
+    });
+
+    await expectReviewError(approve(), "state_unknown");
+  });
+});
+
+describe("error safety", () => {
+  it("keeps Sentry tags free of identifiers, hashes and notes", async () => {
+    const scenarios = [
+      rpcError("P0001", "request_id_conflict"),
+      rpcError("42501", `permission denied ${CONTENT_ID}`),
+      async () => {
+        throw new Error(`socket hang up ${CONTENT_ID}`);
+      },
+    ];
+    for (const scenario of scenarios) {
+      rpc.mockImplementation(scenario as never);
+      await approve({ expectedContentSha256: HASH, notes: "Confidential reviewer note" }).catch(() => undefined);
+    }
+
+    expect(reportServerError).toHaveBeenCalledTimes(3);
+    for (const [, tags] of reportServerError.mock.calls) {
+      for (const [key, value] of Object.entries(tags as Record<string, unknown>)) {
+        expect(ALLOWED_SENTRY_KEYS.has(key)).toBe(true);
+        for (const secret of [CONTENT_ID, ADMIN_PROFILE.id, COMPANY_ID, HASH, "Confidential"]) {
+          expect(String(value)).not.toContain(secret);
+        }
+      }
+    }
   });
 
   it("gives every error code a fixed message that never contains a raw database error", () => {
@@ -500,9 +504,16 @@ describe("review records", () => {
       "forbidden",
       "not_found",
       "lookup_failed",
+      "invalid_request",
+      "invalid_content_hash",
+      "notes_required",
+      "notes_too_long",
+      "notes_not_allowed",
       "invalid_transition",
-      "conflict",
-      "update_failed",
+      "content_changed",
+      "approval_hash_missing",
+      "request_id_conflict",
+      "review_failed",
       "state_unknown",
     ];
     for (const code of codes) {
