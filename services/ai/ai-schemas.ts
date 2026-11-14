@@ -1,6 +1,11 @@
 import { z } from "zod";
+import { GENERATED_ITEM_COUNT_RANGES, type BoundedContentType } from "@/services/ai/content-validation.service";
 
-export const PROMPT_VERSION = "1.0";
+// 1.1: list prompts return a keyed JSON object (strict JSON Schema output) and
+// separate verbatim source excerpts from generated explanations.
+// 1.3: trusted instructions are sent separately from the untrusted policy title, policy text and
+// (for grounding) generated content, which are delimited input blocks (Phase 8 Stage 2B).
+export const PROMPT_VERSION = "1.3";
 
 export const sourceReferenceSchema = z.object({
   sourceDocumentId: z.string().min(1),
@@ -106,6 +111,45 @@ export const aiGeneratedPayloadSchema = z.object({
   keyRules: z.array(keyRuleSchema).min(1),
   grounding: contentGroundingResultSchema,
 });
+
+// ---------------------------------------------------------------------------
+// Provider output contract
+//
+// The exact response shapes requested from the model. Each one is sent as a
+// strict JSON Schema (see providers/openai.provider.ts) and re-validated with
+// Zod on receipt. Strict structured output requires an object at the root, so
+// list generations are wrapped in a single keyed property, and every property
+// must be required, so the `.default([])` fields are plain required arrays here.
+// ---------------------------------------------------------------------------
+
+export const policyAnalysisProviderOutputSchema = policyAnalysisSchema.extend({
+  riskAreas: z.array(z.string().min(1)),
+  importantWarnings: z.array(z.string().min(1)),
+  sections: z.array(z.string().min(1)),
+  ambiguities: z.array(z.string().min(1)),
+});
+
+export const summaryProviderOutputSchema = summarySchema.extend({
+  importantWarnings: z.array(z.string().min(1)),
+});
+
+export const lessonListProviderOutputSchema = z.object({ lessons: z.array(lessonSchema).min(1) });
+export const quizListProviderOutputSchema = z.object({ quizQuestions: z.array(quizQuestionSchema).min(1) });
+export const scenarioListProviderOutputSchema = z.object({ scenarios: z.array(scenarioSchema).min(1) });
+export const flashcardListProviderOutputSchema = z.object({ flashcards: z.array(flashcardSchema).min(1) });
+export const keyRuleListProviderOutputSchema = z.object({ keyRules: z.array(keyRuleSchema).min(1) });
+
+// Stage 2C: the approved item-count ranges, checked on receipt of each list response. The schemas
+// above are still the ones sent to the API (unchanged); these add only the inclusive count range,
+// so an out-of-range list fails that provider step instead of being truncated or padded.
+const boundedList = <T extends z.ZodTypeAny>(item: T, type: BoundedContentType) =>
+  z.array(item).min(GENERATED_ITEM_COUNT_RANGES[type].min).max(GENERATED_ITEM_COUNT_RANGES[type].max);
+
+export const lessonListReceivedOutputSchema = z.object({ lessons: boundedList(lessonSchema, "lessons") });
+export const quizListReceivedOutputSchema = z.object({ quizQuestions: boundedList(quizQuestionSchema, "quizQuestions") });
+export const scenarioListReceivedOutputSchema = z.object({ scenarios: boundedList(scenarioSchema, "scenarios") });
+export const flashcardListReceivedOutputSchema = z.object({ flashcards: boundedList(flashcardSchema, "flashcards") });
+export const keyRuleListReceivedOutputSchema = z.object({ keyRules: boundedList(keyRuleSchema, "keyRules") });
 
 export type PolicyAnalysisV2 = z.infer<typeof policyAnalysisSchema>;
 export type AiGeneratedPayload = z.infer<typeof aiGeneratedPayloadSchema>;

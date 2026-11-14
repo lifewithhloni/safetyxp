@@ -29,7 +29,16 @@ export interface RiskInsight {
   confidence: number;
 }
 
+/** Wall-clock budget for the provider requests of one job attempt. */
+export interface AiRequestBudget {
+  /** Epoch ms after which no provider request may still be running. */
+  deadline: number;
+  now: () => number;
+}
+
 export interface AIProvider {
+  /** Optional: bound every subsequent request (timeout, SDK retries, abort) by the job's deadline. */
+  setRequestBudget?(budget: AiRequestBudget): void;
   analyzePolicy(document: PolicyDocumentMetadata, text: string): Promise<AiProviderResponse<PolicyAnalysis>>;
   generateSummary(document: PolicyDocumentMetadata, analysis: PolicyAnalysis, text: string): Promise<AiProviderResponse<PolicySummary>>;
   generateLearningObjectives(document: PolicyDocumentMetadata, analysis: PolicyAnalysis, text: string): Promise<AiProviderResponse<string[]>>;

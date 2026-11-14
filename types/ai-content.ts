@@ -45,7 +45,10 @@ export interface LearningObjective {
 export interface LearningModule {
   id: string;
   title: string;
+  /** Short generated summary of the lesson. */
   description: string;
+  /** Full generated lesson body. Required by the AI job pipeline; never derived from `description`. */
+  content?: string;
   estimatedMinutes: number;
   objectives: string[];
   order: number;
@@ -121,8 +124,52 @@ export interface GeneratedContentPackage {
   updatedAt: string;
 }
 
+/** Why a provider call failed; only "transient" justifies another job attempt. See ai-provider-errors.ts. */
+export type AiProviderFailureKind = "transient" | "content" | "provider_rejected" | "deadline" | "unknown";
+
+/**
+ * Token usage for one provider request that received a response. Absent when no
+ * request was made (or none completed). `reported: false` means the provider
+ * answered without usage data; no numbers are invented in that case.
+ */
+export type AiProviderUsage =
+  | {
+      reported: true;
+      inputTokens: number;
+      outputTokens: number;
+      totalTokens: number | null;
+      /**
+       * Stage 2D: input tokens served from the provider's prompt cache (part of inputTokens), and
+       * output tokens spent on reasoning (part of outputTokens). Null when the response did not
+       * report a valid value; never assumed to be zero.
+       */
+      cachedInputTokens: number | null;
+      /**
+       * Stage 2D.2: input tokens written to the provider's prompt cache (a different quantity from
+       * cached reads). Null when not reported: never taken as proof that no cache writes occurred.
+       */
+      cacheWriteTokens: number | null;
+      reasoningTokens: number | null;
+      model: string | null;
+    }
+  | { reported: false; model: string | null };
+
 export interface AiProviderResponse<T> {
   success: boolean;
   data: T;
   errors?: string[];
+  /** Set by providers that classify their failures. Unclassified failures keep the legacy retryable behaviour. */
+  failureKind?: AiProviderFailureKind;
+  /** A fixed, content-free code for an unusable response (Stage 2C), e.g. "max_output_tokens". */
+  failureCode?: AiProviderOutputFailureCode;
+  usage?: AiProviderUsage;
 }
+
+/** Why a response that arrived could not be used. Fixed values only; never model output. */
+export type AiProviderOutputFailureCode =
+  | "max_output_tokens"
+  | "content_filter"
+  | "unknown_incomplete_reason"
+  | "empty_output"
+  | "invalid_json"
+  | "schema_validation_failed";

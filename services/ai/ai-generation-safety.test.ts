@@ -1,47 +1,32 @@
 import { describe, expect, it, jest } from "@jest/globals";
+import { readyV2Source, sourcePinFor } from "@/test/fixtures/generation-source";
 
 // ---------------------------------------------------------------------------
-// Task 1: budgetSourceText
+// Task 1: generation source budget (H1 Gate 1: refuse, never shorten)
 // ---------------------------------------------------------------------------
 
-import { budgetSourceText, SOURCE_TEXT_CHAR_BUDGET } from "./ai-job.service";
+import * as aiJobService from "./ai-job.service";
+import { isSourceTextWithinGenerationBudget, SOURCE_TEXT_CHAR_BUDGET } from "./ai-job.service";
 import { OpenAIProvider } from "@/services/ai/providers/openai.provider";
 
-describe("budgetSourceText", () => {
-  it("returns text unchanged when under budget", () => {
-    const short = "A".repeat(100);
-    expect(budgetSourceText(short)).toBe(short);
+describe("generation source budget", () => {
+  it("keeps the existing 80,000-character budget", () => {
+    expect(SOURCE_TEXT_CHAR_BUDGET).toBe(80_000);
   });
 
-  it("returns text unchanged when exactly at budget", () => {
-    const exact = "A".repeat(SOURCE_TEXT_CHAR_BUDGET);
-    expect(budgetSourceText(exact)).toBe(exact);
+  it.each([
+    [1, true],
+    [79_999, true],
+    [80_000, true],
+    [80_001, false],
+    [150_000, false],
+    [1_000_000, false],
+  ])("a %i-character source is eligible: %s", (length, eligible) => {
+    expect(isSourceTextWithinGenerationBudget("A".repeat(length))).toBe(eligible);
   });
 
-  it("truncates oversized text to at most the budget length", () => {
-    const long = "A".repeat(SOURCE_TEXT_CHAR_BUDGET + 10_000);
-    const result = budgetSourceText(long);
-    expect(result.length).toBeLessThanOrEqual(SOURCE_TEXT_CHAR_BUDGET);
-  });
-
-  it("includes an omission marker in truncated text", () => {
-    const long = "A".repeat(SOURCE_TEXT_CHAR_BUDGET * 2);
-    expect(budgetSourceText(long)).toContain("[... content omitted for length ...]");
-  });
-
-  it("preserves document beginning in truncated text", () => {
-    const long = "BEGINNING " + "X".repeat(SOURCE_TEXT_CHAR_BUDGET * 2) + " END";
-    expect(budgetSourceText(long)).toMatch(/^BEGINNING/);
-  });
-
-  it("preserves document end in truncated text", () => {
-    const long = "START " + "X".repeat(SOURCE_TEXT_CHAR_BUDGET * 2) + "ENDING";
-    expect(budgetSourceText(long)).toMatch(/ENDING$/);
-  });
-
-  it("does not silently corrupt short text", () => {
-    const text = "This is a short policy document.";
-    expect(budgetSourceText(text)).toBe(text);
+  it("no longer offers a function that shortens source text", () => {
+    expect("budgetSourceText" in aiJobService).toBe(false);
   });
 });
 
@@ -90,9 +75,12 @@ describe("OpenAIProvider — Responses API structure", () => {
 // Task 3 — Structured output validation and failure handling
 // ---------------------------------------------------------------------------
 
+const mockDb: { current: AiJobDbFake | null } = { current: null };
+
 jest.mock("@/lib/supabase/admin", () => ({
   supabaseAdmin: {
-    from: jest.fn(),
+    from: (table: string) => mockDb.current!.client.from(table),
+    rpc: (name: string, args: Record<string, unknown>) => mockDb.current!.client.rpc(name, args),
     storage: { from: jest.fn() },
   },
 }));
@@ -106,24 +94,37 @@ jest.mock("@/services/ai/ai-usage.service", () => ({
   recordAiUsage: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
 }));
 
-import { supabaseAdmin } from "@/lib/supabase/admin";
 import { getAIProvider } from "@/services/ai/ai-provider-factory";
 import { processAiGenerationJob } from "./ai-job.service";
+import { createAiJobDbFake, type AiJobDbFake } from "@/test/mocks/ai-job-db-fake";
 
-function makeSupabaseMock() {
-  const chain = {
-    update: jest.fn().mockReturnThis(),
-    insert: jest.fn<() => Promise<{ error: null }>>().mockResolvedValue({ error: null }),
-    select: jest.fn().mockReturnThis(),
-    eq: jest.fn().mockReturnThis(),
-    in: jest.fn().mockReturnThis(),
-    order: jest.fn().mockReturnThis(),
-    limit: jest.fn().mockReturnThis(),
-    maybeSingle: jest.fn<() => Promise<{ data: null; error: null }>>().mockResolvedValue({ data: null, error: null }),
-  };
-  (supabaseAdmin.from as ReturnType<typeof jest.fn>).mockReturnValue(chain);
-  return chain;
+const WORKER_TOKEN = "11111111-1111-4111-8111-111111111111";
+const SOURCE_TEXT = "This policy contains safety procedures, compliance requirements, and emergency response steps.";
+
+/** Seeds a job already claimed by WORKER_TOKEN, with a matching policy and document. */
+function makeDb() {
+  const db = createAiJobDbFake();
+  mockDb.current = db;
+  db.tables.policies.push({ id: "policy-001", company_id: "co-001", title: "Fire Safety Policy" });
+  db.tables.policy_documents.push({ id: "doc-001", policy_id: "policy-001", company_id: "co-001", ...readyV2Source(SOURCE_TEXT) });
+  db.tables.ai_generation_jobs.push({
+    // Stage 2E.3: created for this document's current source.
+    ...sourcePinFor(SOURCE_TEXT),
+    id: "job-001",
+    company_id: "co-001",
+    policy_id: "policy-001",
+    policy_document_id: "doc-001",
+    campaign_id: null,
+    created_by: "user-001",
+    status: "ANALYZING",
+    attempt_count: 1,
+    worker_token: WORKER_TOKEN,
+    lease_expires_at: db.iso(db.now() + 600_000),
+  });
+  return db;
 }
+
+const jobOf = (db: AiJobDbFake) => db.tables.ai_generation_jobs[0];
 
 function makeSuccessfulProvider() {
   return {
@@ -155,56 +156,108 @@ function makeSuccessfulProvider() {
   };
 }
 
-const baseJobInput = {
-  jobId: "job-001",
-  companyId: "co-001",
-  policyId: "policy-001",
-  policyDocumentId: "doc-001",
-  createdBy: "user-001",
-  sourceText: "This policy contains safety procedures, compliance requirements, and emergency response steps.",
-  policyTitle: "Fire Safety Policy",
-};
+const baseJobInput = { jobId: "job-001", workerToken: WORKER_TOKEN };
 
 describe("processAiGenerationJob — failure handling", () => {
-  it("marks job FAILED when a generation step fails", async () => {
-    const chain = makeSupabaseMock();
+  it("re-queues the job for a bounded retry when a generation step fails", async () => {
+    const db = makeDb();
     (getAIProvider as ReturnType<typeof jest.fn>).mockReturnValue(makeSuccessfulProvider());
 
-    await processAiGenerationJob(baseJobInput);
+    await expect(processAiGenerationJob(baseJobInput)).resolves.toBe("retry_scheduled");
 
-    const updateCalls = (chain.update as jest.Mock).mock.calls;
-    const finalStatus = updateCalls.at(-1)?.[0] as Record<string, unknown>;
-    expect(finalStatus?.status).toBe("FAILED");
+    expect(jobOf(db)).toMatchObject({ status: "QUEUED", attempt_count: 1 });
+  });
+
+  it("marks job FAILED when a generation step fails on the final attempt", async () => {
+    const db = makeDb();
+    Object.assign(jobOf(db), { attempt_count: 3 });
+    (getAIProvider as ReturnType<typeof jest.fn>).mockReturnValue(makeSuccessfulProvider());
+
+    await expect(processAiGenerationJob(baseJobInput)).resolves.toBe("failed");
+
+    expect(jobOf(db).status).toBe("FAILED");
   });
 
   it("does not persist generated_content when job fails", async () => {
-    const chain = makeSupabaseMock();
+    const db = makeDb();
     (getAIProvider as ReturnType<typeof jest.fn>).mockReturnValue(makeSuccessfulProvider());
 
     await processAiGenerationJob(baseJobInput);
 
-    // generated_content insert should never have been called since generation failed
-    const insertCalls = (chain.insert as jest.Mock).mock.calls.filter(
-      (c) => Array.isArray(c[0]) && (c[0] as Record<string, unknown>[])[0]?.content_type !== undefined
-    );
-    expect(insertCalls.length).toBe(0);
+    expect(db.tables.generated_content).toHaveLength(0);
+    expect(db.rpcCalls.some((call) => call.name === "complete_ai_generation_job")).toBe(false);
   });
 
-  it("marks job FAILED when analysis step fails", async () => {
-    const chain = makeSupabaseMock();
+  it("does not become READY_FOR_REVIEW when analysis step fails", async () => {
+    const db = makeDb();
     const provider = makeSuccessfulProvider();
-    provider.analyzePolicy = jest.fn<() => Promise<{ success: boolean; data: Record<string, unknown>; errors: string[] }>>().mockResolvedValue({
+
+    provider.analyzePolicy = jest.fn<
+      () => Promise<{
+        success: boolean;
+        data: Record<string, unknown>;
+        errors: string[];
+      }>
+    >().mockResolvedValue({
       success: false,
       data: {} as Record<string, unknown>,
       errors: ["Analysis failed due to invalid policy format."],
     });
+
     (getAIProvider as ReturnType<typeof jest.fn>).mockReturnValue(provider);
 
     await processAiGenerationJob(baseJobInput);
 
-    const updateCalls = (chain.update as jest.Mock).mock.calls;
-    const finalStatus = updateCalls.at(-1)?.[0] as Record<string, unknown>;
-    expect(finalStatus?.status).toBe("FAILED");
+    expect(jobOf(db).status).toBe("QUEUED");
+    expect(provider.generateSummary).not.toHaveBeenCalled();
+  });
+
+  it("handles database errors when updating job status", async () => {
+    const db = makeDb();
+    db.failures.rpc.advance_ai_generation_job = { message: "Database unavailable" };
+
+    (getAIProvider as ReturnType<typeof jest.fn>).mockReturnValue(
+      makeSuccessfulProvider()
+    );
+
+    await expect(
+      processAiGenerationJob(baseJobInput)
+    ).resolves.toBe("retry_scheduled");
+
+    expect(db.rpcCalls.map((call) => call.name)).toEqual([
+      "advance_ai_generation_job",
+      "fail_ai_generation_job",
+    ]);
+  });
+
+  it("records only the failure stage, never the raw error, in the employee-readable failure audit", async () => {
+    const db = makeDb();
+    Object.assign(jobOf(db), { attempt_count: 3 });
+    const provider = makeSuccessfulProvider();
+    provider.analyzePolicy = jest.fn<() => Promise<{ success: boolean; data: Record<string, unknown>; errors: string[] }>>().mockResolvedValue({
+      success: false,
+      data: {} as Record<string, unknown>,
+      errors: ["401 Incorrect API key provided: sk-proj-SECRET. relation generated_content 0xDEADBEEF"],
+    });
+    (getAIProvider as ReturnType<typeof jest.fn>).mockReturnValue(provider);
+
+    await expect(processAiGenerationJob(baseJobInput)).resolves.toBe("failed");
+
+    const auditInserts = db.tables.audit_logs.filter((row) => row.action === "AI Generation Failed");
+    expect(auditInserts).toHaveLength(1);
+    expect(auditInserts[0].metadata).toEqual({ policyId: "policy-001", policyDocumentId: "doc-001", failureStage: "analysis" });
+    expect(JSON.stringify(auditInserts[0])).not.toMatch(/SECRET|DEADBEEF|API key/);
+  });
+
+  it("records the generation stage when a later generation step fails", async () => {
+    const db = makeDb();
+    Object.assign(jobOf(db), { attempt_count: 3 });
+    (getAIProvider as ReturnType<typeof jest.fn>).mockReturnValue(makeSuccessfulProvider());
+
+    await expect(processAiGenerationJob(baseJobInput)).resolves.toBe("failed");
+
+    const failure = db.tables.audit_logs.find((row) => row.action === "AI Generation Failed");
+    expect((failure?.metadata as Record<string, unknown>)?.failureStage).toBe("generation");
   });
 });
 
@@ -213,17 +266,15 @@ describe("processAiGenerationJob — failure handling", () => {
 // ---------------------------------------------------------------------------
 
 describe("processAiGenerationJob — grounding source references", () => {
-  it("calls validateContentGrounding on the provider", async () => {
-    makeSupabaseMock();
+  it("does not call validateContentGrounding when generation fails first", async () => {
+    makeDb();
     const provider = makeSuccessfulProvider();
     (getAIProvider as ReturnType<typeof jest.fn>).mockReturnValue(provider);
 
     await processAiGenerationJob(baseJobInput);
 
-    // Even when generation fails, grounding is called only if generation succeeds.
     // Generation fails here (summary returns false), so grounding is not reached.
-    // Verify provider.validateContentGrounding is defined and was provided.
-    expect(typeof provider.validateContentGrounding).toBe("function");
+    expect(provider.validateContentGrounding).not.toHaveBeenCalled();
   });
 
   it("validateContentGrounding is always defined on the provider interface", () => {

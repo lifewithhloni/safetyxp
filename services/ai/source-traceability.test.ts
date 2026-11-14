@@ -1,12 +1,38 @@
 import { describe, expect, it } from "@jest/globals";
-import { validateGeneratedContent } from "@/services/ai/content-validation.service";
+import { MINIMUM_CONTENT_COUNTS, validateGeneratedContent } from "@/services/ai/content-validation.service";
 import type { GeneratedContentPackage } from "@/types/ai-content";
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * Stage 2C: appends distinct copies of the last item until a list holds its approved minimum. The
+ * original items stay first, so every test below still changes the item it always changed.
+ */
+function padToMinimum<T extends { id: string }>(items: T[], minimum: number, distinct: (n: number) => Partial<T>): T[] {
+  const padded = [...items];
+  const last = items[items.length - 1];
+  while (padded.length < minimum) {
+    const n = padded.length + 1;
+    padded.push({ ...last, id: `${last.id}-extra-${n}`, ...distinct(n) });
+  }
+  return padded;
+}
+
 function makeBase(): GeneratedContentPackage {
+  const base = makeOriginalBase();
+  return {
+    ...base,
+    lessons: padToMinimum(base.lessons, MINIMUM_CONTENT_COUNTS.lessons, (n) => ({ title: `Lesson ${n}`, order: n })),
+    quizQuestions: padToMinimum(base.quizQuestions, MINIMUM_CONTENT_COUNTS.quizQuestions, (n) => ({ question: `Question ${n}?` })),
+    scenarios: padToMinimum(base.scenarios, MINIMUM_CONTENT_COUNTS.scenarios, (n) => ({ title: `Scenario ${n}` })),
+    flashcards: padToMinimum(base.flashcards, MINIMUM_CONTENT_COUNTS.flashcards, (n) => ({ front: `Card ${n}?` })),
+    keyRules: padToMinimum(base.keyRules, MINIMUM_CONTENT_COUNTS.keyRules, (n) => ({ rule: `Rule ${n}.` })),
+  };
+}
+
+function makeOriginalBase(): GeneratedContentPackage {
   return {
     policyDocumentId: "doc-001",
     summary: { id: "s1", sourceDocumentId: "doc-001", title: "T", summary: "Non-empty summary text.", keyPoints: ["Point A"], warnings: [], status: "UNDER_REVIEW" },

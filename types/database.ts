@@ -351,7 +351,12 @@ type AiUsageRecord = {
   model: string;
   input_tokens: number;
   output_tokens: number;
-  estimated_cost: number;
+  /** Null when unpriced (migration 032). */
+  estimated_cost: number | null;
+  cost_basis: "legacy_flat_rate" | "rate_card" | "unpriced";
+  /** Migration 033: rate_card exact/upper_bound, unpriced reason, NULL for legacy rows. */
+  cost_qualifier: string | null;
+  pricing_version: string | null;
   created_at: string;
 };
 
@@ -364,7 +369,7 @@ type EmployeeInvitation = {
   expires_at: string;
   accepted_at: string | null;
   status: "PENDING" | "ACCEPTED" | "EXPIRED" | "REVOKED";
-  invited_by: string;
+  invited_by: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -372,7 +377,7 @@ type EmployeeInvitation = {
 type EmployeeImportBatch = {
   id: string;
   company_id: string;
-  created_by: string;
+  created_by: string | null;
   file_name: string;
   total_rows: number;
   processed_rows: number;

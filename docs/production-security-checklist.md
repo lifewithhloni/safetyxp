@@ -63,6 +63,7 @@
 ## Environment Separation
 - Distinct Supabase and Vercel environments for dev/preview/prod.
 - No production secrets in non-production deployments.
+- `AI_PROVIDER=openai`, `OPENAI_API_KEY` and `OPENAI_MODEL` set for every `NODE_ENV=production` deployment; the mock provider is rejected there (docs/operations/ai-provider-configuration.md).
 
 ## Incident Response
 - Incident playbook reviewed: docs/incident-response.md.

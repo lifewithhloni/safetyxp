@@ -1,5 +1,6 @@
 import type { AIProvider, EmployeeRiskContext, RiskInsight } from "@/services/ai/ai-provider";
 import type { ContentGroundingResult } from "@/services/ai/ai-schemas";
+import { countExcerptWords, GENERATED_ITEM_COUNT_RANGES, MIN_SOURCE_EXCERPT_WORDS, ruleSharesWordsWithExcerpt } from "@/services/ai/content-validation.service";
 import type { AiProviderResponse } from "@/types/ai-content";
 import type {
   PolicyDocumentMetadata,
@@ -14,6 +15,120 @@ import type {
 
 function createBaseId(prefix: string) {
   return `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * Like a real provider, the mock cites the document it was given: each excerpt
+ * is a sentence copied verbatim from `text`, so the worker's excerpt
+ * verification passes for any real document. With no usable source text (unit
+ * tests that call the mock directly) it falls back to a fixed sample excerpt.
+ */
+export function quoteSourcePassage(text: string, index: number, fallback: string): string {
+  // Only sentences that would pass the worker's evidence rule (verbatim, at least 8 words).
+  const sentences = (text.match(/[^.!?\n]+[.!?]+/g) ?? [])
+    .map((sentence) => sentence.trim())
+    .filter((sentence) => sentence.length >= 20 && countExcerptWords(sentence) >= MIN_SOURCE_EXCERPT_WORDS);
+  if (sentences.length === 0) return fallback;
+  return sentences[index % sentences.length];
+}
+
+/**
+ * A verbatim sentence that supports `rule` (shares enough significant words with it), as a careful
+ * model would cite. Falls back to the indexed passage, which then fails the relevance check exactly
+ * as an unsupported real excerpt would.
+ */
+export function quoteSupportingPassage(text: string, rule: string, index: number, fallback: string): string {
+  const sentences = (text.match(/[^.!?\n]+[.!?]+/g) ?? [])
+    .map((sentence) => sentence.trim())
+    .filter((sentence) => countExcerptWords(sentence) >= MIN_SOURCE_EXCERPT_WORDS);
+  return sentences.find((sentence) => ruleSharesWordsWithExcerpt(rule, sentence)) ?? quoteSourcePassage(text, index, fallback);
+}
+
+/**
+ * Stage 2C: the mock returns exactly the approved minimum number of each list item. Its original
+ * items come first, unchanged; the rest are generated here, each citing a verbatim sentence of the
+ * document it was given (so excerpt verification behaves as for the original items).
+ */
+const extraCount = (type: keyof typeof GENERATED_ITEM_COUNT_RANGES, existing: number) =>
+  Math.max(0, GENERATED_ITEM_COUNT_RANGES[type].min - existing);
+
+function extraLessons(document: PolicyDocumentMetadata, text: string, existing: number): LearningModule[] {
+  return Array.from({ length: extraCount("lessons", existing) }, (_, i) => ({
+    id: createBaseId("lesson"),
+    title: `Applying the policy in practice, part ${i + 1}`,
+    description: "Work through how the policy's requirements apply during a normal shift.",
+    content: "This lesson walks through the policy requirements as they apply to everyday work. For each requirement, consider when it applies, who is responsible and what a safe outcome looks like. If anything is unclear, ask your supervisor before starting the task.",
+    estimatedMinutes: 6,
+    objectives: ["Apply the policy requirements to daily tasks"],
+    order: existing + i + 1,
+    status: "AI_GENERATED" as const,
+    sourceDocumentId: document.id,
+    sourceSection: "Policy",
+    sourceExcerpt: quoteSourcePassage(text, 9 + i, "Employees must follow site-specific emergency procedures and safety protocols."),
+  }));
+}
+
+function extraQuizQuestions(document: PolicyDocumentMetadata, text: string, existing: number): QuizQuestion[] {
+  return Array.from({ length: extraCount("quizQuestions", existing) }, (_, i) => ({
+    id: createBaseId("quiz"),
+    question: `How should policy requirement ${i + 1} be treated?`,
+    options: ["Followed exactly as written", "Treated as optional guidance", "Applied only during audits", "Applied only by managers"],
+    correctAnswer: "Followed exactly as written",
+    explanation: "Policy requirements apply to everyone they cover, every time.",
+    difficulty: "Easy" as const,
+    xpReward: 40,
+    status: "AI_GENERATED" as const,
+    sourceDocumentId: document.id,
+    sourceSection: "Policy",
+    sourceExcerpt: quoteSourcePassage(text, 11 + i, "Employees must follow site-specific emergency procedures and safety protocols."),
+  }));
+}
+
+function extraScenarios(document: PolicyDocumentMetadata, text: string, existing: number): ScenarioChallenge[] {
+  return Array.from({ length: extraCount("scenarios", existing) }, (_, i) => ({
+    id: createBaseId("scenario"),
+    title: `A colleague asks you to skip a step, case ${i + 1}`,
+    situation: "A colleague under time pressure suggests skipping a step the policy requires.",
+    options: ["Skip the step to save time", "Follow the policy and raise the concern with a supervisor", "Let the colleague decide", "Do the step later"],
+    correctResponse: "Follow the policy and raise the concern with a supervisor",
+    explanation: "Time pressure never removes a policy requirement; concerns go to a supervisor.",
+    learningObjective: "Follow policy requirements under time pressure.",
+    xpReward: 120,
+    status: "AI_GENERATED" as const,
+    sourceDocumentId: document.id,
+    sourceSection: "Policy",
+    sourceExcerpt: quoteSourcePassage(text, 17 + i, "Employees must follow site-specific emergency procedures and safety protocols."),
+  }));
+}
+
+function extraFlashcards(document: PolicyDocumentMetadata, text: string, existing: number): FlashcardItem[] {
+  return Array.from({ length: extraCount("flashcards", existing) }, (_, i) => ({
+    id: createBaseId("flashcard"),
+    front: `What does policy requirement ${i + 1} expect of you?`,
+    back: `To follow cited requirement ${i + 1} exactly as written.`,
+    category: "Policy",
+    difficulty: "Easy" as const,
+    status: "AI_GENERATED" as const,
+    sourceDocumentId: document.id,
+    sourceSection: "Policy",
+    sourceExcerpt: quoteSourcePassage(text, 19 + i, "Employees must follow site-specific emergency procedures and safety protocols."),
+  }));
+}
+
+/** Extra key rules restate their own cited sentence, so each shares its key words with its excerpt. */
+function extraKeyRules(document: PolicyDocumentMetadata, text: string, existing: number): KeyRule[] {
+  return Array.from({ length: extraCount("keyRules", existing) }, (_, i) => {
+    const excerpt = quoteSourcePassage(text, 27 + i, "Employees must follow site-specific emergency procedures and safety protocols.");
+    return {
+      id: createBaseId("rule"),
+      rule: `Follow this requirement: ${excerpt}`,
+      category: "Policy",
+      status: "AI_GENERATED" as const,
+      sourceDocumentId: document.id,
+      sourceSection: "Policy",
+      sourceExcerpt: excerpt,
+    };
+  });
 }
 
 export class MockAIProvider implements AIProvider {
@@ -67,42 +182,40 @@ export class MockAIProvider implements AIProvider {
     };
   }
 
-  async generateLessons(document: PolicyDocumentMetadata, _analysis: PolicyAnalysis, _text: string): Promise<AiProviderResponse<LearningModule[]>> {
-    return {
-      success: true,
-      data: [
+  async generateLessons(document: PolicyDocumentMetadata, _analysis: PolicyAnalysis, text: string): Promise<AiProviderResponse<LearningModule[]>> {
+    const items: LearningModule[] = [
         {
           id: createBaseId("lesson"),
           title: "Policy overview and purpose",
           description: "Introduce the safety policy and explain why it exists.",
+          content: "This policy sets out the safety rules that apply to everyone on site. It explains why the rules exist, who they apply to and what is expected of each employee. Following it protects you, your colleagues and visitors, and non-compliance can lead to serious incidents.",
           estimatedMinutes: 8,
           objectives: ["Define the policy scope", "Recognise why compliance matters"],
           order: 1,
           status: "AI_GENERATED",
           sourceDocumentId: document.id,
           sourceSection: "Section 1",
-          sourceExcerpt: "Employees must follow site-specific emergency procedures and safety protocols.",
+          sourceExcerpt: quoteSourcePassage(text, 0, "Employees must follow site-specific emergency procedures and safety protocols."),
         },
         {
           id: createBaseId("lesson"),
           title: "Hazard identification and reporting",
           description: "Review how to identify common hazards and report them correctly.",
+          content: "A hazard is anything that could cause harm, such as a blocked exit, a spill or damaged equipment. When you identify a hazard, make the area safe if you can do so without risk, then report it to your supervisor straight away using the site reporting procedure. Never assume someone else has already reported it.",
           estimatedMinutes: 10,
           objectives: ["Identify hazards", "Report issues quickly"],
           order: 2,
           status: "AI_GENERATED",
           sourceDocumentId: document.id,
           sourceSection: "Section 2",
-          sourceExcerpt: "Report all safety hazards immediately upon identification.",
+          sourceExcerpt: quoteSourcePassage(text, 1, "Report all safety hazards immediately upon identification."),
         },
-      ],
-    };
+    ];
+    return { success: true, data: [...items, ...extraLessons(document, text, items.length)] };
   }
 
-  async generateQuiz(document: PolicyDocumentMetadata, _analysis: PolicyAnalysis, _text: string): Promise<AiProviderResponse<QuizQuestion[]>> {
-    return {
-      success: true,
-      data: [
+  async generateQuiz(document: PolicyDocumentMetadata, _analysis: PolicyAnalysis, text: string): Promise<AiProviderResponse<QuizQuestion[]>> {
+    const items: QuizQuestion[] = [
         {
           id: createBaseId("quiz"),
           question: "What should you do if you find a blocked emergency exit?",
@@ -110,11 +223,11 @@ export class MockAIProvider implements AIProvider {
           correctAnswer: "Report it immediately",
           explanation: "Blocked exits must be reported immediately so they can be cleared safely.",
           difficulty: "Easy",
-          xpReward: 120,
+          xpReward: 60,
           status: "AI_GENERATED",
           sourceDocumentId: document.id,
           sourceSection: "Section 4.2",
-          sourceExcerpt: "Blocked exits must be reported immediately so they can be cleared safely.",
+          sourceExcerpt: quoteSourcePassage(text, 2, "Blocked exits must be reported immediately so they can be cleared safely."),
         },
         {
           id: createBaseId("quiz"),
@@ -123,20 +236,18 @@ export class MockAIProvider implements AIProvider {
           correctAnswer: "All of the above",
           explanation: "Hot work requires PPE, supervisor awareness, and an approved permit.",
           difficulty: "Medium",
-          xpReward: 140,
+          xpReward: 80,
           status: "AI_GENERATED",
           sourceDocumentId: document.id,
           sourceSection: "Section 5.1",
-          sourceExcerpt: "Hot work requires a permit, supervisor approval, and appropriate PPE.",
+          sourceExcerpt: quoteSourcePassage(text, 3, "Hot work requires a permit, supervisor approval, and appropriate PPE."),
         },
-      ],
-    };
+    ];
+    return { success: true, data: [...items, ...extraQuizQuestions(document, text, items.length)] };
   }
 
-  async generateScenarios(document: PolicyDocumentMetadata, _analysis: PolicyAnalysis, _text: string): Promise<AiProviderResponse<ScenarioChallenge[]>> {
-    return {
-      success: true,
-      data: [
+  async generateScenarios(document: PolicyDocumentMetadata, _analysis: PolicyAnalysis, text: string): Promise<AiProviderResponse<ScenarioChallenge[]>> {
+    const items: ScenarioChallenge[] = [
         {
           id: createBaseId("scenario"),
           title: "Emergency exit blocked during a shift",
@@ -149,16 +260,14 @@ export class MockAIProvider implements AIProvider {
           status: "AI_GENERATED",
           sourceDocumentId: document.id,
           sourceSection: "Section 4.2",
-          sourceExcerpt: "Emergency exits must never be blocked and must remain accessible at all times.",
+          sourceExcerpt: quoteSourcePassage(text, 4, "Emergency exits must never be blocked and must remain accessible at all times."),
         },
-      ],
-    };
+    ];
+    return { success: true, data: [...items, ...extraScenarios(document, text, items.length)] };
   }
 
-  async generateFlashcards(document: PolicyDocumentMetadata, _analysis: PolicyAnalysis, _text: string): Promise<AiProviderResponse<FlashcardItem[]>> {
-    return {
-      success: true,
-      data: [
+  async generateFlashcards(document: PolicyDocumentMetadata, _analysis: PolicyAnalysis, text: string): Promise<AiProviderResponse<FlashcardItem[]>> {
+    const items: FlashcardItem[] = [
         {
           id: createBaseId("flashcard"),
           front: "When do you need to report a hazard?",
@@ -168,7 +277,7 @@ export class MockAIProvider implements AIProvider {
           status: "AI_GENERATED",
           sourceDocumentId: document.id,
           sourceSection: "Section 2",
-          sourceExcerpt: "Report hazards immediately as soon as they are identified.",
+          sourceExcerpt: quoteSourcePassage(text, 5, "Report hazards immediately as soon as they are identified."),
         },
         {
           id: createBaseId("flashcard"),
@@ -179,16 +288,14 @@ export class MockAIProvider implements AIProvider {
           status: "AI_GENERATED",
           sourceDocumentId: document.id,
           sourceSection: "Section 4",
-          sourceExcerpt: "Never bypass, disable, or interfere with emergency equipment or alarms.",
+          sourceExcerpt: quoteSourcePassage(text, 6, "Never bypass, disable, or interfere with emergency equipment or alarms."),
         },
-      ],
-    };
+    ];
+    return { success: true, data: [...items, ...extraFlashcards(document, text, items.length)] };
   }
 
-  async generateKeyRules(document: PolicyDocumentMetadata, _analysis: PolicyAnalysis, _text: string): Promise<AiProviderResponse<KeyRule[]>> {
-    return {
-      success: true,
-      data: [
+  async generateKeyRules(document: PolicyDocumentMetadata, _analysis: PolicyAnalysis, text: string): Promise<AiProviderResponse<KeyRule[]>> {
+    const items: KeyRule[] = [
         {
           id: createBaseId("rule"),
           rule: "Report all safety hazards immediately.",
@@ -196,7 +303,7 @@ export class MockAIProvider implements AIProvider {
           status: "AI_GENERATED",
           sourceDocumentId: document.id,
           sourceSection: "Section 2",
-          sourceExcerpt: "Report all safety hazards to your supervisor immediately upon identification.",
+          sourceExcerpt: quoteSupportingPassage(text, "Report all safety hazards immediately.", 7, "Report all safety hazards to your supervisor immediately upon identification."),
         },
         {
           id: createBaseId("rule"),
@@ -205,10 +312,10 @@ export class MockAIProvider implements AIProvider {
           status: "AI_GENERATED",
           sourceDocumentId: document.id,
           sourceSection: "Section 4.2",
-          sourceExcerpt: "Emergency exits must remain unobstructed and accessible at all times.",
+          sourceExcerpt: quoteSupportingPassage(text, "Keep emergency exits clear at all times.", 8, "Emergency exits must remain unobstructed and accessible at all times."),
         },
-      ],
-    };
+    ];
+    return { success: true, data: [...items, ...extraKeyRules(document, text, items.length)] };
   }
 
   async validateContentGrounding(document: PolicyDocumentMetadata, text: string, _generatedPayload: unknown): Promise<AiProviderResponse<ContentGroundingResult>> {
