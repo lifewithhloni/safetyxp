@@ -22,7 +22,8 @@ const NOW = new Date();
 const DATE_ONLY = NOW.toISOString().slice(0, 10);
 const TEST_FILE_TYPE = "application/pdf";
 const TEST_FILE_BYTES = "%PDF-1.4\n%";
-// 42501: RLS / privilege violation. P0001: exception raised by prevent_profile_security_field_changes.
+// 42501: RLS / privilege violation. P0001: exception raised by a profile guard trigger
+// (prevent_profile_security_field_changes, the deactivation guard or the last-admin check).
 const DENIAL_ERROR_CODES = new Set(["42501", "P0001"]);
 const CLIENT_OPTIONS = { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false } };
 
@@ -803,17 +804,74 @@ async function runStorageTests({ employeeA, adminA, employeeB, adminB }, ids, re
 }
 
 async function runRoleChangeTest({ adminA }, ids, report, adminClient) {
-  // Runs last: it temporarily promotes Employee A, so no later test can be affected.
-  checkpoint();
+  // Runs last. Since migration 023, role, company_id and profile id changes are service-role
+  // operations, and a company always keeps an active administrator. Employee A2 is promoted
+  // temporarily by the service role and always demoted again; Admin A is never changed.
+  const c = "checks";
   const profileA = rowSnapshot(adminClient, "profiles", { id: ids.employeeA });
-  const t17 = writeOutcome(await adminA.from("profiles").update({ role: "admin" }).eq("id", ids.employeeA).select("id"));
-  const promoted = await profileA();
-  appendResult(report, "checks", "TEST 17 Company admin updates managed employee role", t17.kind === "written" && promoted?.role === "admin", t17.detail);
+  const profileA2 = rowSnapshot(adminClient, "profiles", { id: ids.employeeA2 });
 
-  const { error } = await adminClient.from("profiles").update({ role: "employee" }).eq("id", ids.employeeA);
-  const restored = await profileA();
-  if (error || restored?.role !== "employee") {
-    throw new Error(`Could not restore Employee A role after TEST 17: ${error?.message ?? `role is ${restored?.role}`}`);
+  await expectDeniedChange(report, c, "TEST 17 Company admin cannot promote managed employee to admin",
+    () => adminA.from("profiles").update({ role: "admin" }).eq("id", ids.employeeA).select("id"), profileA);
+  await expectDeniedChange(report, c, "TEST 17a Company admin cannot promote managed employee to super_admin",
+    () => adminA.from("profiles").update({ role: "super_admin" }).eq("id", ids.employeeA).select("id"), profileA);
+  await expectDeniedChange(report, c, "TEST 17b Company admin cannot move managed employee to another company",
+    () => adminA.from("profiles").update({ company_id: ids.companyB }).eq("id", ids.employeeA).select("id"), profileA);
+  await expectDeniedChange(report, c, "TEST 17c Company admin cannot change managed employee profile id",
+    () => adminA.from("profiles").update({ id: randomUUID() }).eq("id", ids.employeeA).select("id"), profileA);
+
+  checkpoint();
+  const managedTitle = `${MARKER} ${RUN_ID} updated by admin`;
+  const t17d = writeOutcome(await adminA.from("profiles").update({ job_title: managedTitle }).eq("id", ids.employeeA).select("id"));
+  const t17dStored = await profileA();
+  appendResult(report, c, "TEST 17d Company admin updates managed employee profile field",
+    t17d.kind === "written" && t17dStored?.job_title === managedTitle && t17dStored?.role === "employee", t17d.detail);
+
+  checkpoint();
+  const promotion = await adminClient.from("profiles").update({ role: "admin" }).eq("id", ids.employeeA2).select("id, role");
+  const promoted = !promotion.error && promotion.data?.[0]?.role === "admin";
+  appendResult(report, c, "TEST 17e Service role promotes Employee A2 to admin", promoted,
+    promotion.error ? `unexpected error ${describeError(promotion.error)}` : `role is ${promotion.data?.[0]?.role}`);
+  const notExecuted = "NOT EXECUTED: TEST 17e did not promote Employee A2";
+  try {
+    if (promoted) {
+      await expectDeniedChange(report, c, "TEST 17f Company admin cannot demote another admin",
+        () => adminA.from("profiles").update({ role: "employee" }).eq("id", ids.employeeA2).select("id"), profileA2);
+      const t17f = report[c].at(-1);
+      const t17fHeld = t17f?.name.startsWith("TEST 17f ") && t17f.passed && (await profileA2())?.role === "admin";
+      if (t17fHeld) {
+        await expectDeniedChange(report, c, "TEST 17g Company admin cannot edit another admin's profile fields",
+          () => adminA.from("profiles").update({ job_title: "Unauthorized admin edit" }).eq("id", ids.employeeA2).select("id"), profileA2);
+      } else {
+        appendResult(report, c, "TEST 17g Company admin cannot edit another admin's profile fields", false,
+          "NOT EXECUTED: TEST 17f did not preserve Employee A2's admin role");
+      }
+    } else {
+      appendResult(report, c, "TEST 17f Company admin cannot demote another admin", false, notExecuted);
+      appendResult(report, c, "TEST 17g Company admin cannot edit another admin's profile fields", false, notExecuted);
+    }
+  } finally {
+    // Restore Employee A2 whenever it is not an employee. Admin A is still active, so this never
+    // leaves Company A without an administrator.
+    const before = await profileA2();
+    let restoreError = null;
+    if (before?.role !== "employee") {
+      ({ error: restoreError } = await adminClient.from("profiles").update({ role: "employee" }).eq("id", ids.employeeA2));
+    }
+    const restored = await profileA2();
+    const restoredOk = !restoreError && restored?.role === "employee";
+    if (!promoted) {
+      appendResult(report, c, "TEST 17h Service role demotes Employee A2 back to employee", false, notExecuted);
+    } else if (before?.role === "employee") {
+      appendResult(report, c, "TEST 17h Service role demotes Employee A2 back to employee", false,
+        "NOT EXECUTED: Employee A2 was no longer an admin before the service-role demotion (see TEST 17f)");
+    } else {
+      appendResult(report, c, "TEST 17h Service role demotes Employee A2 back to employee", restoredOk,
+        restoredOk ? "role is employee" : `restore failed: ${restoreError ? describeError(restoreError) : `role is ${restored?.role}`}`);
+    }
+    if (!restoredOk) {
+      throw new Error(`Could not restore Employee A2 role after TEST 17: ${restoreError?.message ?? `role is ${restored?.role}`}`);
+    }
   }
 }
 
