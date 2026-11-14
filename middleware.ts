@@ -80,6 +80,10 @@ export async function middleware(request: NextRequest) {
   return response;
 }
 
+// The policy-document upload route (/api/policies/{policyId}/documents/upload, that exact shape
+// only) is excluded: when middleware runs, Next.js buffers a copy of every request body and
+// silently truncates it at proxyClientMaxBodySize. The route does its own authentication and
+// session refresh, and Next.js returns any refreshed auth cookies on its response.
 export const config = {
-  matcher: ["/((?!_next/static|_next/image|favicon.ico|.*\.(?:svg|png|jpg|jpeg|gif|webp)$).*)"],
+  matcher: ["/((?!_next/static|_next/image|favicon.ico|api/policies/[^/]+/documents/upload$|.*\.(?:svg|png|jpg|jpeg|gif|webp)$).*)"],
 };
