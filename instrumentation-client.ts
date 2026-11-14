@@ -7,6 +7,9 @@ import * as Sentry from "@sentry/nextjs";
 Sentry.init({
   dsn: "https://bd74f54ac4dae6b279bbe4c6a0fb30a1@o4512016090791936.ingest.de.sentry.io/4512016138371152",
 
+  // Never send events from local development; production (and test) keep the SDK default.
+  enabled: process.env.NODE_ENV !== "development",
+
   dataCollection: {
     userInfo: false,
     httpBodies: [],
