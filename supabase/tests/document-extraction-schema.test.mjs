@@ -217,8 +217,9 @@ describe("successful extraction through the migration-built schema", () => {
     await asService(db, `
       INSERT INTO public.ai_generation_jobs (company_id, policy_id, policy_document_id, created_by, status, generation_requested_at)
       VALUES ($1, $2, $3, $4, 'QUEUED', now())`, [COMPANY_A, POLICY_A, documentId, ADMIN_A]);
-    const claimed = await asService(db, `SELECT id FROM public.claim_ai_generation_jobs($1, 5, 600)`, [randomUUID()]);
-    assert.equal(claimed.rows.length, 1);
+    // Migration 035: the claim takes the daily attempt limits (approved: 10 global, 3 per company).
+    const claimed = await asService(db, `SELECT public.claim_ai_generation_jobs($1, 5, 600, 10, 3) AS r`, [randomUUID()]);
+    assert.equal(claimed.rows[0].r.jobs.length, 1);
   });
 
   it("agrees with the service on the 50-character boundary", async () => {

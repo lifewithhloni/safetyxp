@@ -16,6 +16,7 @@ import {
   type UploadViewState,
 } from "./policy-document-upload";
 import { POLICY_DOCUMENT_UPLOAD_ERRORS } from "@/lib/uploads/policy-document-upload-limits";
+import { DOCUMENT_EXTRACTION_FAILURE_MESSAGES } from "@/lib/uploads/document-extraction-failure";
 
 const POLICY_ID = "11111111-1111-4111-8111-111111111111";
 const PDF = "application/pdf";
@@ -135,6 +136,14 @@ describe("uploadPolicyDocument", () => {
   it("reports a successful upload whose extraction failed", async () => {
     await expect(uploadPolicyDocument(deps(respond(201, { success: true, documentId: "doc-1", jobId: "job-1", extractionStatus: "failed" }))))
       .resolves.toEqual({ kind: "uploaded", documentId: "doc-1", extractionStatus: "failed" });
+  });
+
+  it("keeps a known failure code and drops an unknown one", async () => {
+    const failed = (failureCode: string) => uploadPolicyDocument(deps(respond(201, { success: true, documentId: "doc-1", jobId: null, extractionStatus: "failed", failureCode })));
+    const known = await failed("no_text");
+    expect(known).toEqual({ kind: "uploaded", documentId: "doc-1", extractionStatus: "failed", failureCode: "no_text" });
+    expect(resolveUploadOutcome(known, "scan.pdf", { status: "uploading", fileName: "scan.pdf" }).state).toMatchObject({ failureCode: "no_text" });
+    await expect(failed("<b>x</b>")).resolves.toEqual({ kind: "uploaded", documentId: "doc-1", extractionStatus: "failed" });
   });
 
   it("treats an incomplete success response as an error", async () => {
@@ -299,6 +308,11 @@ describe("PolicyDocumentUploadView", () => {
     expect(markup).toContain("was uploaded, but text extraction failed");
     expect(markup).toContain("The document is");
     expect(markup).not.toContain("Text extraction complete");
+  });
+
+  it("success with a known extraction failure explains what to do", () => {
+    const markup = render({ status: "uploaded", fileName: "scan.pdf", extractionStatus: "failed", failureCode: "no_text" });
+    expect(markup).toContain(DOCUMENT_EXTRACTION_FAILURE_MESSAGES.no_text.replace("'", "&#x27;"));
   });
 
   it("error: shows the message as an alert and keeps the control usable for a retry", () => {

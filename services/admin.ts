@@ -5,6 +5,7 @@ export const adminNavigation: AdminNavItem[] = [
   { label: "Employees", href: "/admin/employees", description: "People and access", icon: "users" },
   { label: "Learning Campaigns", href: "/admin/learning-campaigns", description: "Training programs", icon: "campaigns" },
   { label: "Policies", href: "/admin/policies", description: "Governance content", icon: "policies" },
+  { label: "AI Content Review", href: "/admin/content-studio", description: "Generated training packages", icon: "content-review" },
   { label: "Reports", href: "/admin/reports", description: "Insights and analytics", icon: "reports" },
   { label: "Certificates", href: "/admin/certificates", description: "Issued credentials", icon: "certificates" },
   { label: "Settings", href: "/admin/settings", description: "Workspace preferences", icon: "settings" },

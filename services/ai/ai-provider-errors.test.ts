@@ -11,6 +11,7 @@ import {
   AiProviderBudgetError,
   AiProviderOutputError,
   classifyProviderError,
+  isBillingExhaustedError,
   isRetryableProviderFailure,
 } from "@/services/ai/ai-provider-errors";
 
@@ -58,6 +59,53 @@ describe("classifyProviderError", () => {
   it("treats an exhausted job budget and an aborted request as deadline failures", () => {
     expect(classifyProviderError(new AiProviderBudgetError(5_000))).toBe("deadline");
     expect(classifyProviderError(new APIUserAbortError())).toBe("deadline");
+  });
+
+  describe("Stage R7: billing exhaustion is provider_rejected, ordinary rate limits stay transient", () => {
+    /** Exactly how the SDK builds the error from a response body: APIError.generate(status, body, ...). */
+    const sdkError = (status: number, error: Record<string, unknown>) =>
+      APIError.generate(status, { error: { message: "redacted", param: null, ...error } }, `status ${status}`, headers);
+
+    it("the SDK copies the body's error type, code and param onto the error (the fields the fix reads)", () => {
+      const error = sdkError(429, { type: "insufficient_quota", code: "credit_balance_exhausted", param: "model" });
+      expect(error).toBeInstanceOf(APIError);
+      expect(error).toMatchObject({ status: 429, type: "insufficient_quota", code: "credit_balance_exhausted", param: "model" });
+    });
+
+    it.each([
+      ["429 with the live Phase 8 body (type insufficient_quota, code credit_balance_exhausted)", sdkError(429, { type: "insufficient_quota", code: "credit_balance_exhausted" })],
+      ["429 with type insufficient_quota only", sdkError(429, { type: "insufficient_quota", code: null })],
+      ["429 with code credit_balance_exhausted only", sdkError(429, { type: null, code: "credit_balance_exhausted" })],
+      ["429 with code insufficient_quota only (older shape)", sdkError(429, { type: null, code: "insufficient_quota" })],
+      ["a non-429 status carrying type insufficient_quota", sdkError(400, { type: "insufficient_quota", code: null })],
+      ["a 5xx carrying code credit_balance_exhausted (billing wins over the 5xx rule)", sdkError(503, { type: null, code: "credit_balance_exhausted" })],
+    ])("%s → provider_rejected (never retried)", (_label, error) => {
+      expect(isBillingExhaustedError(error)).toBe(true);
+      expect(classifyProviderError(error)).toBe("provider_rejected");
+      expect(isRetryableProviderFailure(classifyProviderError(error))).toBe(false);
+    });
+
+    it.each([
+      ["429 rate limit (type requests, code rate_limit_exceeded)", sdkError(429, { type: "requests", code: "rate_limit_exceeded" })],
+      ["429 token rate limit (type tokens, code rate_limit_exceeded)", sdkError(429, { type: "tokens", code: "rate_limit_exceeded" })],
+      ["429 without any billing indicator", sdkError(429, { type: null, code: null })],
+      ["429 with no error body at all", APIError.generate(429, undefined, "429", headers)],
+    ])("%s → transient (existing behaviour)", (_label, error) => {
+      expect(isBillingExhaustedError(error)).toBe(false);
+      expect(classifyProviderError(error)).toBe("transient");
+    });
+
+    it.each([
+      ["401 authentication", sdkError(401, { type: "invalid_request_error", code: "invalid_api_key" }), "provider_rejected"],
+      ["403 permission", sdkError(403, { type: "invalid_request_error", code: "unsupported_country_region_territory" }), "provider_rejected"],
+      ["400 invalid request", sdkError(400, { type: "invalid_request_error", code: "invalid_json_schema" }), "provider_rejected"],
+      ["404 unknown model", sdkError(404, { type: "invalid_request_error", code: "model_not_found" }), "provider_rejected"],
+      ["500 server error", sdkError(500, { type: "server_error", code: null }), "transient"],
+      ["timeout", new APIConnectionTimeoutError(), "transient"],
+      ["network failure", new APIConnectionError({ message: "socket hang up" }), "transient"],
+    ])("%s keeps its existing classification", (_label, error, expected) => {
+      expect(classifyProviderError(error)).toBe(expected);
+    });
   });
 
   it("does not assume unknown errors are transient", () => {

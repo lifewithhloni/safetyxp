@@ -1,8 +1,10 @@
 import { describe, expect, it } from "@jest/globals";
 import {
   canAccessRoute,
+  employeeRoutePrefixes,
   getRedirectTargetForRole,
   isAdminRoutePath,
+  isEmployeeRoutePath,
   isProtectedRoutePath,
   type AuthContext,
 } from "./auth-utils";
@@ -58,6 +60,32 @@ describe("auth routing and policy helpers", () => {
   it("does not classify similarly named non-admin paths as admin routes", () => {
     expect(isAdminRoutePath("/administrator")).toBe(false);
     expect(isAdminRoutePath("/administer")).toBe(false);
+  });
+
+  it("protects every employee training route and its dynamic sub-paths", () => {
+    const missionId = "11111111-1111-4111-8111-111111111111";
+    for (const prefix of ["/today", "/lesson", "/quick-check", "/scenario", "/mission-complete"]) {
+      for (const pathname of [prefix, `${prefix}/`, `${prefix}/${missionId}`, `${prefix}/${missionId}/review`]) {
+        expect(isEmployeeRoutePath(pathname)).toBe(true);
+        expect(isProtectedRoutePath(pathname)).toBe(true);
+      }
+    }
+    expect(employeeRoutePrefixes).toEqual(["/today", "/lesson", "/quick-check", "/scenario", "/mission-complete"]);
+  });
+
+  it("matches employee prefixes only on the / boundary", () => {
+    for (const pathname of ["/lessonx", "/lessons", "/today2", "/quick-checks", "/scenarios", "/mission-completed", "/x/lesson", "/lesson-plan"]) {
+      expect(isEmployeeRoutePath(pathname)).toBe(false);
+      expect(isProtectedRoutePath(pathname)).toBe(false);
+    }
+  });
+
+  it("keeps the existing exact protected routes and leaves public pages unprotected", () => {
+    expect(isProtectedRoutePath("/certificates")).toBe(true);
+    expect(isProtectedRoutePath("/profile")).toBe(true);
+    for (const pathname of ["/", "/login", "/verify/ABC123", "/forgot-password"]) {
+      expect(isProtectedRoutePath(pathname)).toBe(false);
+    }
   });
 
   it("requires a valid profile and company membership", () => {

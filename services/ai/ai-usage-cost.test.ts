@@ -14,10 +14,15 @@ const mockCreate = jest.fn<(args: CreateArgs, options?: unknown) => Promise<unkn
 const mockDb: { current: AiJobDbFake | null } = { current: null };
 const mockReportServerError = jest.fn();
 const mockPricing: { card: unknown } = { card: null };
+/** Stage S2.2D: the fetch the provider gives the SDK (its kill-switch-guarded, send-counting fetch). */
+const mockSdkFetch: { current: ((url: string, init?: object) => Promise<unknown>) | null } = { current: null };
 
 jest.mock("openai", () => ({
   __esModule: true,
-  default: jest.fn().mockImplementation(() => ({ responses: { create: (args: CreateArgs, options?: unknown) => mockCreate(args, options) } })),
+  default: jest.fn().mockImplementation((...args: unknown[]) => {
+    mockSdkFetch.current = (args[0] as { fetch?: (url: string, init?: object) => Promise<unknown> } | undefined)?.fetch ?? null;
+    return { responses: { create: (args: CreateArgs, options?: unknown) => mockCreate(args, options) } };
+  }),
 }));
 jest.mock("@/lib/supabase/admin", () => ({
   supabaseAdmin: {
@@ -304,6 +309,65 @@ describe("worker usage records", () => {
     })]);
     expect((db.tables.audit_logs.find((row) => row.action === "AI Generation Failed") as { metadata: { usage: Record<string, unknown> } }).metadata.usage)
       .toMatchObject({ providerCalls: 3, reportedCalls: 2, source: "partially_reported" });
+  });
+
+  describe("Stage S2.2D: a send whose SDK retry the kill switch refused (R6)", () => {
+    /**
+     * Drives the provider's real guarded fetch (as the SDK would) for one format: a first send that
+     * reaches the provider (a fake fetch answering 500), then the switch goes off and the guarded
+     * fetch refuses the SDK's retry. The SDK's final error carries the refusal as its cause.
+     */
+    function serveR6For(r6Format: string, sends: { count: number }) {
+      const fakeFetch = (async () => { sends.count += 1; return new Response("{}", { status: 500 }); }) as unknown as typeof fetch;
+      (getAIProvider as jest.Mock).mockImplementation(() => new OpenAIProvider("sk-test-not-a-real-key", "gpt-test", { fetch: fakeFetch }));
+      mockCreate.mockImplementation(async (args) => {
+        const name = args.text.format.name;
+        if (name !== r6Format) return { ...responsesApiResult(VALID_OUTPUT_BY_FORMAT[name]), usage: usageOf(1200, 800, { cached: 100, writes: 0 }) };
+        await mockSdkFetch.current!("https://api.openai.test/v1/responses", { method: "POST", body: "{}" });
+        delete process.env.AI_GENERATION_ENABLED;
+        let refused: unknown;
+        try { await mockSdkFetch.current!("https://api.openai.test/v1/responses", { method: "POST", body: "{}" }); } catch (error) { refused = error; }
+        throw Object.assign(new Error("Connection error."), { cause: refused });
+      });
+    }
+    const quotaTotal = () => [...db.quotaCounters.values()].reduce((sum, n) => sum + n, 0);
+
+    it("after a reported step, the attempt is partially reported (incomplete_usage), never complete or priced", async () => {
+      mockPricing.card = TEST_CARD; // a priced model: without S2.2D this attempt would be priced as exact
+      const sends = { count: 0 };
+      serveR6For("policy_summary", sends);
+      seed();
+      try {
+        await processQueuedAiGenerationJobs({ now: db.now });
+      } finally {
+        process.env.AI_GENERATION_ENABLED = "true";
+      }
+
+      expect(sends.count).toBe(1); // one real send; the retry was refused before fetch
+      expect(db.tables.ai_generation_jobs[0]).toMatchObject({ status: "QUEUED", attempt_count: 1 }); // S2.2B: attempt kept
+      expect(usageRows()).toEqual([expect.objectContaining({
+        operation: "generate_content_failed:partially_reported", input_tokens: 1200, output_tokens: 800,
+        estimated_cost: null, cost_basis: "unpriced", cost_qualifier: "incomplete_usage",
+      })]);
+      expect(quotaTotal()).toBe(2); // one claim's reservations, never decremented
+    });
+
+    it("as the attempt's only send, nothing is invented: no usage row, no cost, attempt kept", async () => {
+      mockPricing.card = TEST_CARD;
+      const sends = { count: 0 };
+      serveR6For("policy_analysis", sends);
+      seed();
+      try {
+        await processQueuedAiGenerationJobs({ now: db.now });
+      } finally {
+        process.env.AI_GENERATION_ENABLED = "true";
+      }
+
+      expect(sends.count).toBe(1);
+      expect(db.tables.ai_generation_jobs[0]).toMatchObject({ status: "QUEUED", attempt_count: 1 });
+      expect(usageRows()).toEqual([]);
+      expect(quotaTotal()).toBe(2);
+    });
   });
 
   it("a failure with no usage at all creates no usage row (nothing fabricated)", async () => {

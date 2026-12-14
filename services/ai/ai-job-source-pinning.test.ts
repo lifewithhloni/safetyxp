@@ -181,16 +181,19 @@ describe("reuse of an existing active job", () => {
     expect(db.tables.audit_logs).toEqual([]);
   });
 
-  it("does not bypass the one-active-job rule: a concurrent job with another pin is refused, not duplicated", async () => {
+  // R10.3-2C.5.1: the lookup and the insert are one atomic admission (migration 041), so a competing job
+  // can only exist before it. Real concurrency is proven against PostgreSQL (the 041 harness).
+  it("does not bypass the one-active-job rule: a job with another pin that exists first is refused, not duplicated", async () => {
     seedDocument();
-    db.hooks.beforeInsert = (table) => {
-      if (table === "ai_generation_jobs" && db.tables.ai_generation_jobs.length === 0) {
-        seedJob({ id: "job-winner", ...sourcePinFor(AMENDED_TEXT) });
-      }
-    };
+    seedJob({ id: "job-winner", ...sourcePinFor(AMENDED_TEXT) });
 
     await expect(createAiGenerationJob({ ...REQUEST, requestGeneration: true })).rejects.toMatchObject({ code: "source_pin_mismatch" });
     expect(db.tables.ai_generation_jobs.map((row) => row.id)).toEqual(["job-winner"]);
+    // One admission call, with the pin taken from the document row (never from the caller).
+    expect(db.rpcCalls.filter((call) => call.name === "admit_ai_generation_job")).toEqual([{
+      name: "admit_ai_generation_job",
+      args: expect.objectContaining({ p_source_text_sha256: hashCanonicalText(POLICY_SOURCE_TEXT), p_source_extraction_version: 2, p_request_generation: true }),
+    }]);
   });
 
   it("models migration 034: an UPDATE that would change a pin is refused by the database", async () => {

@@ -1,3 +1,6 @@
+import type { ProviderOutputDiagnostics } from "@/services/ai/provider-output-diagnostics";
+import type { ProviderFailureDiagnostics } from "@/services/ai/provider-failure-diagnostics";
+
 export type ContentStatus = "DRAFT" | "QUEUED" | "ANALYZING" | "GENERATING" | "VALIDATING" | "AI_GENERATED" | "NEEDS_REVIEW" | "UNDER_REVIEW" | "READY_FOR_REVIEW" | "APPROVED" | "REJECTED" | "FAILED" | "PUBLISHED";
 
 export interface PolicyDocumentMetadata {
@@ -20,6 +23,10 @@ export interface PolicyAnalysis {
   sentiment?: string;
   potentialAmbiguities: string[];
   potentialSafetySensitiveStatements: string[];
+  /** The learning objectives the provider generated for this policy. */
+  learningObjectives?: string[];
+  /** Workplace hazards identified in the policy; separate from its warnings. */
+  hazards?: string[];
   status: ContentStatus;
 }
 
@@ -49,6 +56,9 @@ export interface LearningModule {
   description: string;
   /** Full generated lesson body. Required by the AI job pipeline; never derived from `description`. */
   content?: string;
+  /** Short illustrations of the lesson in everyday work. */
+  workplaceExamples?: string[];
+  keyTakeaways?: string[];
   estimatedMinutes: number;
   objectives: string[];
   order: number;
@@ -79,6 +89,8 @@ export interface ScenarioChallenge {
   options: string[];
   correctResponse: string;
   explanation: string;
+  /** What each option could lead to, one entry per option. */
+  consequences?: { option: string; consequence: string }[];
   learningObjective: string;
   xpReward: number;
   status: ContentStatus;
@@ -162,6 +174,10 @@ export interface AiProviderResponse<T> {
   failureKind?: AiProviderFailureKind;
   /** A fixed, content-free code for an unusable response (Stage 2C), e.g. "max_output_tokens". */
   failureCode?: AiProviderOutputFailureCode;
+  /** Structural diagnostics of an unusable response (counts, codes and booleans only; never output text). */
+  outputDiagnostics?: ProviderOutputDiagnostics;
+  /** Which kind of failure it was (fixed vocabulary, HTTP status, allowlisted provider error type/code; never text). */
+  failureDiagnostics?: ProviderFailureDiagnostics;
   usage?: AiProviderUsage;
 }
 

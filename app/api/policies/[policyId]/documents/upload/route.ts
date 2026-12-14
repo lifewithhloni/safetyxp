@@ -12,6 +12,8 @@ import {
 import { extractAndPersistDocumentText, SUPPORTED_MIME_TYPES } from "@/services/ai/document-analysis.service";
 import { DocumentSignatureError, validateDocumentSignature } from "@/services/ai/document-signature.service";
 import { createAiGenerationJob } from "@/services/ai/ai-job.service";
+import { recordExtractionFailure } from "@/services/ai/document-extraction-audit.service";
+import type { DocumentExtractionFailureCode } from "@/lib/uploads/document-extraction-failure";
 import {
   POLICY_DOCUMENT_MAX_BYTES,
   POLICY_DOCUMENT_MAX_REQUEST_BYTES,
@@ -235,6 +237,7 @@ export async function POST(
     // so the object is not downloaded again. On failure the service marks the document "failed";
     // the document and its object are kept.
     let extractionSucceeded = false;
+    let failureCode: DocumentExtractionFailureCode | undefined;
     try {
       await extractAndPersistDocumentText({
         policyDocumentId: documentId,
@@ -243,14 +246,21 @@ export async function POST(
         fileBytes: new Uint8Array(fileBuffer),
       });
       extractionSucceeded = true;
-    } catch {
-      // Reported to Sentry inside extractAndPersistDocumentText.
+    } catch (extractionError) {
+      // Reported to Sentry inside extractAndPersistDocumentText; only its fixed code leaves the server.
+      failureCode = await recordExtractionFailure(extractionError, {
+        policyDocumentId: documentId,
+        policyId,
+        companyId: auth.profile.company_id,
+        userId: auth.profile.id,
+        trigger: "upload",
+      });
     }
 
     if (!extractionSucceeded) {
       // No held job for a document without usable text.
       return NextResponse.json(
-        { success: true, documentId, jobId: null, extractionStatus: "failed" },
+        { success: true, documentId, jobId: null, extractionStatus: "failed", ...(failureCode ? { failureCode } : {}) },
         { status: 201 },
       );
     }

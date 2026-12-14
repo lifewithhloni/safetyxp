@@ -130,7 +130,7 @@ describe("short safety rules with contextual evidence", () => {
   });
 });
 
-describe("prompt instructions (PROMPT_VERSION 1.3)", () => {
+describe("prompt instructions (PROMPT_VERSION 1.5)", () => {
   // Stage 2B: the rules are the trusted `instructions`; the policy text is untrusted `input`.
   const built = {
     lessons: buildLessonPrompt("Site Policy", POLICY, "doc-001"),
@@ -138,7 +138,7 @@ describe("prompt instructions (PROMPT_VERSION 1.3)", () => {
     scenarios: buildScenarioPrompt("Site Policy", POLICY, "doc-001"),
     flashcards: buildFlashcardPrompt("Site Policy", POLICY, "doc-001"),
     keyRules: buildKeyRulePrompt("Site Policy", POLICY, "doc-001"),
-    grounding: buildGroundingPrompt("Site Policy", POLICY, "{}"),
+    grounding: buildGroundingPrompt("Site Policy", POLICY, "{}", "doc-001"),
   };
   const prompts = Object.fromEntries(Object.entries(built).map(([name, prompt]) => [name, prompt.instructions])) as Record<keyof typeof built, string>;
 
@@ -151,8 +151,19 @@ describe("prompt instructions (PROMPT_VERSION 1.3)", () => {
     expect(prompt).toContain("Never paraphrase, fabricate or complete an excerpt from memory");
     expect(prompt).toContain('Never cite an omission marker such as "[... content omitted for length ...]"');
     expect(prompt).toContain("leave that item out");
-    expect(prompt).toContain('item "Keep fire exits clear." with sourceExcerpt "All employees must ensure that fire exits and emergency escape routes remain clear at all times."');
     expect(prompt).toMatch(/VERBATIM/);
+  });
+
+  it("the five list prompts keep their topical example word for word", () => {
+    for (const prompt of [prompts.lessons, prompts.quiz, prompts.scenarios, prompts.flashcards, prompts.keyRules]) {
+      expect(prompt).toContain('item "Keep fire exits clear." with sourceExcerpt "All employees must ensure that fire exits and emergency escape routes remain clear at all times."');
+    }
+  });
+
+  it("the grounding prompt (PROMPT_VERSION 1.9) replaces the topical example with a labelled neutral one", () => {
+    expect(prompts.grounding).not.toContain("All employees must ensure that fire exits and emergency escape routes remain clear at all times.");
+    expect(prompts.grounding).not.toContain("Keep fire exits clear.");
+    expect(prompts.grounding).toContain("Illustrative example only. This sentence is invented, is not from the supplied policy and must never be cited");
   });
 
   it("keeps the existing list-prompt rules word for word", () => {
@@ -171,8 +182,8 @@ describe("prompt instructions (PROMPT_VERSION 1.3)", () => {
     expect(prompts.grounding).not.toContain(POLICY);
   });
 
-  it("is version 1.3", () => {
-    expect(PROMPT_VERSION).toBe("1.3");
+  it("is version 1.10", () => {
+    expect(PROMPT_VERSION).toBe("1.11");
   });
 });
 
@@ -267,7 +278,7 @@ describe("worker with short key rules", () => {
     const keyRules = db.tables.generated_content.find((row) => row.content_type === "key_rules") as {
       content: { prompt_version: string; data: Array<{ rule: string; sourceReference: { sourceExcerpt: string } }> };
     };
-    expect(keyRules.content.prompt_version).toBe("1.3");
+    expect(keyRules.content.prompt_version).toBe("1.11");
     expect(keyRules.content.data.slice(0, 2).map((item) => [item.rule, item.sourceReference.sourceExcerpt])).toEqual([
       ["Keep fire exits clear.", EXIT_SENTENCE],
       ["Wear your safety helmet.", HELMET_SENTENCE],

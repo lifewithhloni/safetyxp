@@ -51,6 +51,23 @@ export interface AIProvider {
   generateRiskInsight(context: EmployeeRiskContext): Promise<AiProviderResponse<RiskInsight>>;
 }
 
+/**
+ * The learning objectives of a policy are the ones its analysis generated. Shared by every provider, so
+ * the mock and OpenAI behave the same: blank and repeated entries are dropped, and when nothing usable
+ * remains the step fails as unusable content. There is no generic substitute.
+ */
+export function learningObjectivesFromAnalysis(analysis: PolicyAnalysis): AiProviderResponse<string[]> {
+  const objectives = [...new Set((analysis.learningObjectives ?? []).map((item) => item.trim()).filter((item) => item.length > 0))];
+  if (objectives.length > 0) return { success: true, data: objectives };
+  return {
+    success: false,
+    data: [],
+    errors: ["The policy analysis returned no usable learning objectives."],
+    failureKind: "content",
+    failureCode: "schema_validation_failed",
+  };
+}
+
 export type AIProviderConfig = {
   provider: "mock" | "openai";
   apiKey?: string;

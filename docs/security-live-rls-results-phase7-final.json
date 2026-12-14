@@ -1,0 +1,479 @@
+{
+  "generatedAt": "2026-10-19T15:35:32.626Z",
+  "marker": "SAFETYXP_SECURITY_TEST",
+  "runId": "1792424132597-ccabc12e",
+  "targetProjectRef": "uyblrfweabzagxrpyvzr",
+  "manifestPath": "C:\\Users\\User\\AppData\\Local\\Temp\\safetyxp-security-test-runs\\1792424132597-ccabc12e.json",
+  "status": "completed",
+  "phase": "completed",
+  "error": null,
+  "checks": [
+    {
+      "name": "TEST 1 Employee A reads own Company A mission",
+      "passed": true,
+      "detail": "1 row(s) visible"
+    },
+    {
+      "name": "TEST 2 Employee A cannot read Company B mission",
+      "passed": true,
+      "detail": "hidden by RLS"
+    },
+    {
+      "name": "TEST 3 Admin A reads Company A profiles",
+      "passed": true,
+      "detail": "1 row(s) visible"
+    },
+    {
+      "name": "TEST 4 Admin A cannot read Company B profiles",
+      "passed": true,
+      "detail": "hidden by RLS"
+    },
+    {
+      "name": "TEST 5a Employee A reads own company policy",
+      "passed": true,
+      "detail": "1 row(s) visible"
+    },
+    {
+      "name": "TEST 5 Employee A cannot read Company B policy",
+      "passed": true,
+      "detail": "hidden by RLS"
+    },
+    {
+      "name": "TEST 6a Employee A reads own certificate",
+      "passed": true,
+      "detail": "1 row(s) visible"
+    },
+    {
+      "name": "TEST 6 Employee A cannot read Company B certificate",
+      "passed": true,
+      "detail": "hidden by RLS"
+    },
+    {
+      "name": "TEST 6b Employee A reads own company policy document",
+      "passed": true,
+      "detail": "1 row(s) visible"
+    },
+    {
+      "name": "TEST 7 Admin A cannot read Company B campaign",
+      "passed": true,
+      "detail": "hidden by RLS"
+    },
+    {
+      "name": "TEST 8 Admin A reads Company A campaign",
+      "passed": true,
+      "detail": "1 row(s) visible"
+    },
+    {
+      "name": "TEST 9 Employee A updates allowed profile field",
+      "passed": true,
+      "detail": "1 row(s) written"
+    },
+    {
+      "name": "TEST 10 Employee A cannot change own company_id",
+      "passed": true,
+      "detail": "denied P0001: Users cannot change their own profile id, company_id, or role."
+    },
+    {
+      "name": "TEST 11 Employee A cannot change own role",
+      "passed": true,
+      "detail": "denied P0001: Users cannot change their own profile id, company_id, or role."
+    },
+    {
+      "name": "TEST 12 Employee A cannot change own profile id",
+      "passed": true,
+      "detail": "denied P0001: Users cannot change their own profile id, company_id, or role."
+    },
+    {
+      "name": "TEST 13 Employee A cannot modify Employee B profile",
+      "passed": true,
+      "detail": "0 rows affected (filtered by RLS)"
+    },
+    {
+      "name": "TEST 14 Admin A cannot change own role",
+      "passed": true,
+      "detail": "denied P0001: Users cannot change their own profile id, company_id, or role."
+    },
+    {
+      "name": "TEST 15 Admin A cannot change own company_id",
+      "passed": true,
+      "detail": "denied P0001: Users cannot change their own profile id, company_id, or role."
+    },
+    {
+      "name": "TEST 16 Admin A cannot change own profile id",
+      "passed": true,
+      "detail": "denied P0001: Users cannot change their own profile id, company_id, or role."
+    },
+    {
+      "name": "TEST 19 Employee A cannot modify own XP",
+      "passed": true,
+      "detail": "0 rows affected (filtered by RLS)"
+    },
+    {
+      "name": "TEST 20 Employee A cannot fake mission completion",
+      "passed": true,
+      "detail": "0 rows affected (filtered by RLS)"
+    },
+    {
+      "name": "TEST 21a Employee A reads own notifications",
+      "passed": true,
+      "detail": "1 row(s) visible"
+    },
+    {
+      "name": "TEST 21 Employee A cannot read Company B notifications",
+      "passed": true,
+      "detail": "hidden by RLS"
+    },
+    {
+      "name": "TEST 17 Company admin updates managed employee role",
+      "passed": true,
+      "detail": "1 row(s) written"
+    }
+  ],
+  "reverse": [
+    {
+      "name": "REV 1 Employee B reads own Company B mission",
+      "passed": true,
+      "detail": "1 row(s) visible"
+    },
+    {
+      "name": "REV 2 Employee B cannot read Company A mission",
+      "passed": true,
+      "detail": "hidden by RLS"
+    },
+    {
+      "name": "REV 3 Admin B reads Company B profiles",
+      "passed": true,
+      "detail": "1 row(s) visible"
+    },
+    {
+      "name": "REV 4 Admin B cannot read Company A profiles",
+      "passed": true,
+      "detail": "hidden by RLS"
+    },
+    {
+      "name": "REV 5 Employee B cannot read Company A policy",
+      "passed": true,
+      "detail": "hidden by RLS"
+    },
+    {
+      "name": "REV 6 Employee B cannot read Company A certificate",
+      "passed": true,
+      "detail": "hidden by RLS"
+    },
+    {
+      "name": "REV 7 Employee B cannot read Company A policy document",
+      "passed": true,
+      "detail": "hidden by RLS"
+    },
+    {
+      "name": "REV 8 Employee B cannot read Company A notifications",
+      "passed": true,
+      "detail": "hidden by RLS"
+    },
+    {
+      "name": "REV 9 Admin B reads Company B campaign",
+      "passed": true,
+      "detail": "1 row(s) visible"
+    },
+    {
+      "name": "REV 10 Admin B cannot read Company A campaign",
+      "passed": true,
+      "detail": "hidden by RLS"
+    },
+    {
+      "name": "REV 11 Admin B cannot read Company A notifications",
+      "passed": true,
+      "detail": "hidden by RLS"
+    },
+    {
+      "name": "REV 12 Admin B cannot modify Employee A profile",
+      "passed": true,
+      "detail": "0 rows affected (filtered by RLS)"
+    },
+    {
+      "name": "REV 13 Admin B cannot change Employee A role",
+      "passed": true,
+      "detail": "0 rows affected (filtered by RLS)"
+    },
+    {
+      "name": "REV 14 Employee B cannot modify Employee A profile",
+      "passed": true,
+      "detail": "0 rows affected (filtered by RLS)"
+    },
+    {
+      "name": "REV 15 Admin B cannot modify Employee A XP",
+      "passed": true,
+      "detail": "0 rows affected (filtered by RLS)"
+    },
+    {
+      "name": "REV 16 Admin B cannot modify Company A mission progress",
+      "passed": true,
+      "detail": "0 rows affected (filtered by RLS)"
+    },
+    {
+      "name": "REV 17 Admin B cannot read Company A campaign participants",
+      "passed": true,
+      "detail": "hidden by RLS"
+    },
+    {
+      "name": "REV 18 Admin B cannot assign Company B employee to Company A campaign",
+      "passed": true,
+      "detail": "denied 42501: new row violates row-level security policy for table \"campaign_participants\""
+    },
+    {
+      "name": "REV 19 Admin B cannot assign Company A employee to Company B campaign",
+      "passed": true,
+      "detail": "denied 42501: new row violates row-level security policy for table \"campaign_participants\""
+    },
+    {
+      "name": "REV 20 Admin B cannot alter Company A assignment",
+      "passed": true,
+      "detail": "0 rows affected (filtered by RLS)"
+    },
+    {
+      "name": "REV 21 Admin B cannot delete Company A assignment",
+      "passed": true,
+      "detail": "0 rows affected (filtered by RLS)"
+    }
+  ],
+  "idor": [
+    {
+      "name": "IDOR employee id",
+      "passed": true,
+      "detail": "hidden by RLS"
+    },
+    {
+      "name": "IDOR campaign id",
+      "passed": true,
+      "detail": "hidden by RLS"
+    },
+    {
+      "name": "IDOR policy id",
+      "passed": true,
+      "detail": "hidden by RLS"
+    },
+    {
+      "name": "IDOR certificate id",
+      "passed": true,
+      "detail": "hidden by RLS"
+    },
+    {
+      "name": "IDOR document id",
+      "passed": true,
+      "detail": "hidden by RLS"
+    },
+    {
+      "name": "IDOR mission id",
+      "passed": true,
+      "detail": "hidden by RLS"
+    }
+  ],
+  "participants": [
+    {
+      "name": "PART 1 Employee A cannot self-assign to Company A campaign",
+      "passed": true,
+      "detail": "denied 42501: new row violates row-level security policy for table \"campaign_participants\""
+    },
+    {
+      "name": "PART 2 Admin A assigns Company A employee to Company A campaign",
+      "passed": true,
+      "detail": "1 row(s) written"
+    },
+    {
+      "name": "PART 3 Admin A cannot assign Company B employee to Company A campaign",
+      "passed": true,
+      "detail": "denied 42501: new row violates row-level security policy for table \"campaign_participants\""
+    },
+    {
+      "name": "PART 4 Admin A cannot assign Company A employee to Company B campaign",
+      "passed": true,
+      "detail": "denied 42501: new row violates row-level security policy for table \"campaign_participants\""
+    },
+    {
+      "name": "PART 5 Admin A cannot assign a non-employee profile",
+      "passed": true,
+      "detail": "denied 42501: new row violates row-level security policy for table \"campaign_participants\""
+    },
+    {
+      "name": "PART 6 Employee A cannot alter own assignment",
+      "passed": true,
+      "detail": "0 rows affected (filtered by RLS)"
+    },
+    {
+      "name": "PART 7 Employee A cannot delete own assignment",
+      "passed": true,
+      "detail": "0 rows affected (filtered by RLS)"
+    },
+    {
+      "name": "PART 8 Employee A cannot alter colleague assignment",
+      "passed": true,
+      "detail": "0 rows affected (filtered by RLS)"
+    },
+    {
+      "name": "PART 9a Admin A reads Company A campaign participants",
+      "passed": true,
+      "detail": "2 row(s) visible"
+    },
+    {
+      "name": "PART 9b Admin A sees both Company A assignments",
+      "passed": true,
+      "detail": "2 assignment(s) visible"
+    },
+    {
+      "name": "PART 10 Admin A cannot read Company B campaign participants",
+      "passed": true,
+      "detail": "hidden by RLS"
+    },
+    {
+      "name": "PART 11 Admin A cannot read Company B employee assignments",
+      "passed": true,
+      "detail": "hidden by RLS"
+    },
+    {
+      "name": "PART 12 Admin A cannot alter Company B assignment",
+      "passed": true,
+      "detail": "0 rows affected (filtered by RLS)"
+    },
+    {
+      "name": "PART 13 Admin A cannot delete Company B assignment",
+      "passed": true,
+      "detail": "0 rows affected (filtered by RLS)"
+    },
+    {
+      "name": "PART 14 Admin A cannot re-point assignment to Company B employee",
+      "passed": true,
+      "detail": "denied 42501: new row violates row-level security policy for table \"campaign_participants\""
+    },
+    {
+      "name": "PART 15 Admin A cannot move assignment to Company B campaign",
+      "passed": true,
+      "detail": "denied 42501: new row violates row-level security policy for table \"campaign_participants\""
+    }
+  ],
+  "storage": [
+    {
+      "name": "STORE 1 Employee A downloads own certificate",
+      "passed": true,
+      "detail": "signed URL issued"
+    },
+    {
+      "name": "STORE 2 Employee A downloads own company policy document",
+      "passed": true,
+      "detail": "signed URL issued"
+    },
+    {
+      "name": "STORE 3 Employee A cannot download Company B certificate",
+      "passed": true,
+      "detail": "denied: Object not found"
+    },
+    {
+      "name": "STORE 4 Admin A cannot download Company B certificate",
+      "passed": true,
+      "detail": "denied: Object not found"
+    },
+    {
+      "name": "STORE 5 Employee A cannot download Company B policy document",
+      "passed": true,
+      "detail": "denied: Object not found"
+    },
+    {
+      "name": "STORE 6 Admin A cannot download Company B policy document",
+      "passed": true,
+      "detail": "denied: Object not found"
+    },
+    {
+      "name": "STORE 7 Employee B downloads own certificate",
+      "passed": true,
+      "detail": "signed URL issued"
+    },
+    {
+      "name": "STORE 8 Employee B cannot download Company A certificate",
+      "passed": true,
+      "detail": "denied: Object not found"
+    },
+    {
+      "name": "STORE 9 Admin B cannot download Company A certificate",
+      "passed": true,
+      "detail": "denied: Object not found"
+    },
+    {
+      "name": "STORE 10 Admin B cannot download Company A policy document",
+      "passed": true,
+      "detail": "denied: Object not found"
+    }
+  ],
+  "observations": [
+    {
+      "name": "OBS 1 Employee A visibility of colleague assignments in Company A campaign",
+      "colleagueRowsVisible": 0,
+      "detail": "0 colleague row(s) visible"
+    }
+  ],
+  "passed": 77,
+  "failed": 0,
+  "cleanup": {
+    "status": "clean",
+    "deleted": [
+      "storage policy-documents/company/df919c71-5cb1-44e8-8afe-465cc50d25e9/policy-documents/1792424132597-ccabc12e-426643db-f5aa-432b-b57e-b636ff946868.pdf",
+      "storage policy-documents/company/82972ab0-cc10-4d98-9f92-85cb61a03848/policy-documents/1792424132597-ccabc12e-157c56fe-b366-4a9e-8a12-402a8f912a58.pdf",
+      "storage certificates/company/df919c71-5cb1-44e8-8afe-465cc50d25e9/certificates/1792424132597-ccabc12e-892ba85f-69f8-4c7b-8d06-0a6f7bd6c026.pdf",
+      "storage certificates/company/82972ab0-cc10-4d98-9f92-85cb61a03848/certificates/1792424132597-ccabc12e-304adb97-6a56-4d29-87b4-133cbeaa6a42.pdf",
+      "company SAFETYXP_SECURITY_TEST_1792424132597-ccabc12e_COMPANY_A",
+      "company SAFETYXP_SECURITY_TEST_1792424132597-ccabc12e_COMPANY_B",
+      "auth user 699e587c-d3b6-4527-8b95-69baa3931a98",
+      "auth user 77f6c7aa-dc6d-4790-a5cc-1c4cffa8a5fa",
+      "auth user 3ae666ad-0b61-484f-a8cf-e7c2e72f260d",
+      "auth user faaaba63-72b9-43cd-973e-c359f69afc6e",
+      "auth user aac810f6-a3de-46af-9d7f-a7bec093c0a8"
+    ],
+    "absent": [],
+    "skipped": [],
+    "failures": [],
+    "verification": [
+      {
+        "resource": "storage policy-documents/company/df919c71-5cb1-44e8-8afe-465cc50d25e9/policy-documents/1792424132597-ccabc12e-426643db-f5aa-432b-b57e-b636ff946868.pdf",
+        "gone": true
+      },
+      {
+        "resource": "storage policy-documents/company/82972ab0-cc10-4d98-9f92-85cb61a03848/policy-documents/1792424132597-ccabc12e-157c56fe-b366-4a9e-8a12-402a8f912a58.pdf",
+        "gone": true
+      },
+      {
+        "resource": "storage certificates/company/df919c71-5cb1-44e8-8afe-465cc50d25e9/certificates/1792424132597-ccabc12e-892ba85f-69f8-4c7b-8d06-0a6f7bd6c026.pdf",
+        "gone": true
+      },
+      {
+        "resource": "storage certificates/company/82972ab0-cc10-4d98-9f92-85cb61a03848/certificates/1792424132597-ccabc12e-304adb97-6a56-4d29-87b4-133cbeaa6a42.pdf",
+        "gone": true
+      },
+      {
+        "resource": "company df919c71-5cb1-44e8-8afe-465cc50d25e9",
+        "gone": true
+      },
+      {
+        "resource": "company 82972ab0-cc10-4d98-9f92-85cb61a03848",
+        "gone": true
+      },
+      {
+        "resource": "auth user 699e587c-d3b6-4527-8b95-69baa3931a98",
+        "gone": true
+      },
+      {
+        "resource": "auth user 77f6c7aa-dc6d-4790-a5cc-1c4cffa8a5fa",
+        "gone": true
+      },
+      {
+        "resource": "auth user 3ae666ad-0b61-484f-a8cf-e7c2e72f260d",
+        "gone": true
+      },
+      {
+        "resource": "auth user faaaba63-72b9-43cd-973e-c359f69afc6e",
+        "gone": true
+      },
+      {
+        "resource": "auth user aac810f6-a3de-46af-9d7f-a7bec093c0a8",
+        "gone": true
+      }
+    ]
+  }
+}

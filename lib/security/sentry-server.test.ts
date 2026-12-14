@@ -38,4 +38,32 @@ describe("server Sentry reporting", () => {
     expect(captured.message).not.toContain("recipient@example.com");
     expect(captured.message).not.toContain("secret");
   });
+
+  it("allowlists the Stage R9.5 grounding decision tags (codes and numbers) and still drops other keys", () => {
+    setTags.mockClear();
+    reportServerError(new Error("grounding blocked"), {
+      component: "ai",
+      outcome: "grounding_blocked",
+      grounding_reasons: "NOT_GROUNDED,ERROR_ISSUES_PRESENT",
+      grounding_confidence: 0.42,
+      grounding_threshold: 0.7,
+      grounding_error_issues: 2,
+      grounding_warning_issues: 1,
+      grounding_references: 3,
+      grounding_document_id_mismatches: 0,
+      grounding_issue_text: "must never be sent",
+    } as never);
+
+    expect(setTags).toHaveBeenCalledWith({
+      component: "ai",
+      outcome: "grounding_blocked",
+      grounding_reasons: "NOT_GROUNDED,ERROR_ISSUES_PRESENT",
+      grounding_confidence: "0.42",
+      grounding_threshold: "0.7",
+      grounding_error_issues: "2",
+      grounding_warning_issues: "1",
+      grounding_references: "3",
+      grounding_document_id_mismatches: "0",
+    });
+  });
 });

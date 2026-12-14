@@ -2,7 +2,7 @@ export interface AdminNavItem {
   label: string;
   href: string;
   description: string;
-  icon: "home" | "users" | "campaigns" | "policies" | "reports" | "certificates" | "settings";
+  icon: "home" | "users" | "campaigns" | "policies" | "content-review" | "reports" | "certificates" | "settings";
 }
 
 export interface MetricItem {

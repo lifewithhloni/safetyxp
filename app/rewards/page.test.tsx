@@ -28,7 +28,8 @@ describe("RewardsPage", () => {
 
     const markup = renderToStaticMarkup(createElement(RewardsPage));
 
-    expect(markup).toContain("XP tracking is not available for your account yet");
+    expect(markup).toContain("When XP is recorded for an activity you have completed, you can see it on that activity&#x27;s page.");
+    expect(markup).not.toContain("XP tracking is not available");
     expect(markup).toContain("Your achievements will appear here");
     expect(markup).toContain("Streak tracking is not available yet");
     expect(markup).not.toContain("0 XP");

@@ -17,8 +17,9 @@ export async function middleware(request: NextRequest) {
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const supabaseKey = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ?? process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 
+  // Without Supabase configuration the session cannot be checked, so every protected route fails closed.
   if (!supabaseUrl || !supabaseKey) {
-    if (isAdminRoute) {
+    if (isProtectedRoutePath(pathname)) {
       const redirectUrl = request.nextUrl.clone();
       redirectUrl.pathname = "/login";
       redirectUrl.searchParams.set("redirect", pathname);

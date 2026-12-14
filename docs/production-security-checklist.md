@@ -64,6 +64,9 @@
 - Distinct Supabase and Vercel environments for dev/preview/prod.
 - No production secrets in non-production deployments.
 - `AI_PROVIDER=openai`, `OPENAI_API_KEY` and `OPENAI_MODEL` set for every `NODE_ENV=production` deployment; the mock provider is rejected there (docs/operations/ai-provider-configuration.md).
+- `AI_GENERATION_DAILY_GLOBAL_ATTEMPT_LIMIT=10` and `AI_GENERATION_DAILY_COMPANY_ATTEMPT_LIMIT=3` set for every deployment that runs the AI worker (missing or invalid values: the worker claims nothing). These are UTC-day attempt quotas, not token or monetary budgets: a reservation is used when a job is claimed and is never refunded (docs/operations/ai-provider-configuration.md).
+- `AI_GENERATION_ENABLED=true` set only where AI generation is approved; a missing or any other value disables it (fail closed). A change needs a redeploy; revoke the OpenAI key for an immediate stop. In-flight requests finish or time out; requested queued jobs resume when re-enabled; held jobs stay held. Revoking the key is not a pause: claimed jobs can fail and need a new generation request by an administrator (docs/operations/ai-provider-configuration.md).
+- Before production, decide on the deferred AI quota items: individual reservation records and administrative quota visibility, and removal or fencing of the dormant legacy provider path (Stage S2.2C) (docs/operations/ai-provider-configuration.md).
 
 ## Incident Response
 - Incident playbook reviewed: docs/incident-response.md.

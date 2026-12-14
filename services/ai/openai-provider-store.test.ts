@@ -8,7 +8,7 @@ import { describe, expect, it, jest } from "@jest/globals";
  * serialised for the HTTP request, not an internal object. No network, OpenAI or database access.
  */
 
-import { OpenAIProvider } from "@/services/ai/providers/openai.provider";
+import { GPT_6_LUNA_MODEL, OpenAIProvider, PROVIDER_MAX_OUTPUT_TOKENS, PROVIDER_OUTPUT_FORMATS, buildStrictTextFormat, toOutboundJsonSchema } from "@/services/ai/providers/openai.provider";
 import { aiGeneratedPayloadSchema } from "@/services/ai/ai-schemas";
 import type { PolicyAnalysis, PolicyDocumentMetadata } from "@/types/ai-content";
 import {
@@ -68,7 +68,7 @@ function responsesBody(payload: unknown) {
 type SentRequest = { url: string; method: string | undefined; body: Record<string, unknown> };
 
 /** A fetch stand-in that answers with `payload` and records the parsed body of every request. */
-function providerWithFakeFetch(payload: unknown) {
+function providerWithFakeFetch(payload: unknown, model = "gpt-test") {
   const sent: SentRequest[] = [];
   const fetch = jest.fn(async (url: unknown, init: unknown) => {
     const request = init as RequestInit;
@@ -76,7 +76,7 @@ function providerWithFakeFetch(payload: unknown) {
     sent.push({ url: String(url), method: request.method, body: JSON.parse(request.body as string) as Record<string, unknown> });
     return new Response(JSON.stringify(responsesBody(payload)), { status: 200, headers: { "content-type": "application/json" } });
   }) as unknown as typeof globalThis.fetch;
-  return { provider: new OpenAIProvider("sk-test-not-real", "gpt-test", { fetch }), sent };
+  return { provider: new OpenAIProvider("sk-test-not-real", model, { fetch }), sent };
 }
 
 // Every method that sends a Responses API request: the eight generation calls. (The dormant
@@ -163,5 +163,82 @@ describe("OpenAIProvider — explicit response storage control (store: false)", 
     clock += 200_000;
     await provider.generateLessons(metadata, analysis, POLICY_SOURCE_TEXT);
     expect(sent.map((request) => request.body.store)).toEqual([false, false]);
+  });
+});
+
+/** The approved per-format output limits (Stage 2C); the GPT-6 Luna patch must not change them. */
+const APPROVED_OUTPUT_LIMITS = {
+  policy_analysis: 2_000, policy_summary: 1_500, lesson_list: 8_000, quiz_question_list: 4_000,
+  scenario_list: 4_000, flashcard_list: 6_000, key_rule_list: 6_000, content_grounding_result: 2_500,
+};
+
+describe("OpenAIProvider — GPT-6 Luna reasoning effort (gpt-6-luna only)", () => {
+  it("the model constant is exactly gpt-6-luna and the output limits are unchanged", () => {
+    expect(GPT_6_LUNA_MODEL).toBe("gpt-6-luna");
+    expect(PROVIDER_MAX_OUTPUT_TOKENS).toEqual(APPROVED_OUTPUT_LIMITS);
+  });
+
+  it.each(REQUESTS)("%s with gpt-6-luna sends reasoning effort \"none\" and keeps every other field", async (_name, formatName, payload, call) => {
+    const { provider, sent } = providerWithFakeFetch(payload, "gpt-6-luna");
+
+    const result = await call(provider);
+
+    expect(result).toMatchObject({ success: true, usage: { reported: true } });
+    expect(sent).toHaveLength(1);
+    const [{ body }] = sent;
+    expect(body.reasoning).toEqual({ effort: "none" });
+    expect(body.model).toBe("gpt-6-luna");
+    expect(body.store).toBe(false);
+    expect(body.text).toMatchObject({ format: { type: "json_schema", name: formatName, strict: true } });
+    expect(body.max_output_tokens).toBe(APPROVED_OUTPUT_LIMITS[formatName as keyof typeof APPROVED_OUTPUT_LIMITS]);
+    expect(Object.keys(body).sort()).toEqual(["input", "instructions", "max_output_tokens", "model", "reasoning", "store", "text"]);
+    expect(body).not.toHaveProperty("temperature");
+    expect(body).not.toHaveProperty("top_p");
+  });
+
+  it.each(REQUESTS)("%s with any other model sends no reasoning parameter (request unchanged)", async (_name, formatName, payload, call) => {
+    for (const model of ["gpt-test", "gpt-4.1-mini", "gpt-6-astra", "GPT-6-LUNA", "gpt-6-luna-mini", "gpt-6-luna-2026-05-18"]) {
+      const { provider, sent } = providerWithFakeFetch(payload, model);
+
+      await call(provider);
+
+      const [{ body }] = sent;
+      expect(body.model).toBe(model);
+      expect(body).not.toHaveProperty("reasoning");
+      expect(body.max_output_tokens).toBe(APPROVED_OUTPUT_LIMITS[formatName as keyof typeof APPROVED_OUTPUT_LIMITS]);
+      expect(Object.keys(body).sort()).toEqual(["input", "instructions", "max_output_tokens", "model", "store", "text"]);
+    }
+  });
+
+  it.each(REQUESTS)("%s transmits its schema without minLength, every other keyword kept (any model)", async (_name, formatName, payload, call) => {
+    const format = Object.values(PROVIDER_OUTPUT_FORMATS).find((f) => f.name === formatName)!;
+    const built = buildStrictTextFormat(format).schema as Record<string, unknown>;
+    for (const model of ["gpt-test", "gpt-6-luna"]) {
+      const { provider, sent } = providerWithFakeFetch(payload, model);
+
+      await call(provider);
+
+      const transmitted = (sent[0].body.text as { format: { schema: unknown } }).format.schema;
+      expect(JSON.stringify(transmitted)).not.toMatch(/"minLength"/);
+      expect(transmitted).toEqual(toOutboundJsonSchema(built));
+    }
+    // The schema the request is built from still carries the non-empty-string constraints.
+    expect(JSON.stringify(built)).toMatch(/"minLength"/);
+  });
+
+  it("keeps reasoning effort \"none\" on the SDK's retried attempt", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    let calls = 0;
+    const fetch = (async (_url: unknown, init: unknown) => {
+      calls += 1;
+      sent.push(JSON.parse((init as RequestInit).body as string) as Record<string, unknown>);
+      return calls === 1
+        ? new Response(JSON.stringify({ error: { message: "status 500", type: "error", code: null } }), { status: 500, headers: { "content-type": "application/json", "retry-after-ms": "1" } })
+        : new Response(JSON.stringify(responsesBody(validLessonListOutput)), { status: 200, headers: { "content-type": "application/json" } });
+    }) as unknown as typeof globalThis.fetch;
+    const provider = new OpenAIProvider("sk-test-not-real", "gpt-6-luna", { fetch });
+
+    await expect(provider.generateLessons(metadata, analysis, POLICY_SOURCE_TEXT)).resolves.toMatchObject({ success: true });
+    expect(sent.map((body) => body.reasoning)).toEqual([{ effort: "none" }, { effort: "none" }]);
   });
 });

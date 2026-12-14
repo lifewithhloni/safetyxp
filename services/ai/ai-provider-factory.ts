@@ -1,6 +1,7 @@
 import { MockAIProvider } from "@/services/ai/mock-ai-provider";
 import type { AIProvider, AIProviderConfig } from "@/services/ai/ai-provider";
 import { OpenAIProvider } from "@/services/ai/providers/openai.provider";
+import { assertAiGenerationEnabled } from "@/services/ai/ai-generation-switch";
 
 /**
  * The AI provider environment is missing or invalid. Distinct from provider
@@ -66,7 +67,12 @@ export function assertAIProviderConfiguration() {
   resolveAIProviderConfig();
 }
 
+/**
+ * Creates the configured provider. Phase 8 Stage S1: refuses (AiGenerationDisabledError) while the
+ * central kill switch is off, for every provider, before any configuration is resolved.
+ */
 export function getAIProvider(config?: AIProviderConfig): AIProvider {
+  assertAiGenerationEnabled();
   const resolved = resolveAIProviderConfig(config);
 
   return resolved.provider === "openai"

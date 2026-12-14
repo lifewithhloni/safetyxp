@@ -33,7 +33,7 @@ export default function RewardsPage() {
                 {isLoading
                   ? "Checking your account..."
                   : isAuthenticated && user
-                    ? "XP tracking is not available for your account yet. Your total and level will appear here when recorded."
+                    ? "When XP is recorded for an activity you have completed, you can see it on that activity's page."
                     : "Sign in to view achievements connected to your account."}
               </p>
             </div>

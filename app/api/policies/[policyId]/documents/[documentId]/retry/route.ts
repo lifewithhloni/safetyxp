@@ -64,7 +64,10 @@ export async function POST(
       case "not_eligible":
         return safeErrorResponse(409, POLICY_DOCUMENT_RETRY_MESSAGES.notEligible);
       case "failed":
-        return NextResponse.json({ success: true, documentId, extractionStatus: "failed" }, { status: 200 });
+        return NextResponse.json(
+          { success: true, documentId, extractionStatus: "failed", ...(outcome.failureCode ? { failureCode: outcome.failureCode } : {}) },
+          { status: 200 },
+        );
       case "extracted":
         return NextResponse.json(
           {

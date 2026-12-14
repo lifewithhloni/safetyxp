@@ -2,6 +2,8 @@ import { supabaseAdmin } from "@/lib/supabase/admin";
 import { reportServerError } from "@/lib/security/sentry-server";
 import { extractAndPersistDocumentText } from "@/services/ai/document-analysis.service";
 import { createAiGenerationJob } from "@/services/ai/ai-job.service";
+import { recordExtractionFailure } from "@/services/ai/document-extraction-audit.service";
+import type { DocumentExtractionFailureCode } from "@/lib/uploads/document-extraction-failure";
 
 /**
  * Recovery stage R4b: manual retry of a failed or interrupted policy document extraction.
@@ -22,7 +24,7 @@ import { createAiGenerationJob } from "@/services/ai/ai-job.service";
 
 export type PolicyDocumentRetryOutcome =
   | { kind: "not_eligible" }
-  | { kind: "failed"; documentId: string; stage: "record" | "extraction" }
+  | { kind: "failed"; documentId: string; stage: "record" | "extraction"; failureCode?: DocumentExtractionFailureCode }
   | {
       kind: "extracted";
       documentId: string;
@@ -105,8 +107,15 @@ export async function retryPolicyDocumentExtraction(input: {
       fileType: document.file_type,
       attempt,
     });
-  } catch {
-    return { kind: "failed", documentId: input.policyDocumentId, stage: "extraction" };
+  } catch (extractionError) {
+    const failureCode = await recordExtractionFailure(extractionError, {
+      policyDocumentId: input.policyDocumentId,
+      policyId: input.policyId,
+      companyId: input.companyId,
+      userId: input.requestedBy,
+      trigger: "retry",
+    });
+    return { kind: "failed", documentId: input.policyDocumentId, stage: "extraction", ...(failureCode ? { failureCode } : {}) };
   }
 
   const persistence = extracted.structurePersistence;

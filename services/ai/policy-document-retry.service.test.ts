@@ -73,7 +73,7 @@ type State = { documents: Row[]; policies: Row[]; objects: Map<string, Uint8Arra
 let clockTick = 0;
 
 function fakeSupabase(state: State) {
-  const log = { ops: [] as string[], downloads: [] as string[], updates: [] as Array<{ values: Row; filters: Array<[string, unknown]>; matched: number }> };
+  const log = { audits: [] as Row[], ops: [] as string[], downloads: [] as string[], updates: [] as Array<{ values: Row; filters: Array<[string, unknown]>; matched: number }> };
   const matches = (row: Row, filters: Array<[string, unknown]>) => filters.every(([column, value]) => row[column] === value);
   const select = (rows: Row[], table: string) => {
     const filters: Array<[string, unknown]> = [];
@@ -90,6 +90,11 @@ function fakeSupabase(state: State) {
     return builder;
   };
   (supabaseAdmin.from as unknown as jest.Mock).mockImplementation((table: unknown) => ({
+    insert: async (row: Row) => {
+      if (table !== "audit_logs") throw new Error(`unexpected insert into ${String(table)}`);
+      log.audits.push(row);
+      return { error: null };
+    },
     select: () => select(table === "policies" ? state.policies : state.documents, String(table)),
     update: (values: Row) => {
       const filters: Array<[string, unknown]> = [];
@@ -255,7 +260,7 @@ describe("retry reads the stored file through R2", () => {
   ])("refuses %s: the attempt fails safely, nothing is parsed and no job is created", async (_label, overrides, bytes) => {
     const row = documentRow(overrides);
     const { state } = setup({ objects: new Map([[String(row.storage_path), bytes]]) }, row, bytes);
-    await expect(retry()).resolves.toEqual({ kind: "failed", documentId: DOC, stage: "extraction" });
+    await expect(retry()).resolves.toEqual({ kind: "failed", documentId: DOC, stage: "extraction", failureCode: "stored_file_invalid" });
     expect(mockPdf.parsed).toEqual([]);
     expect(mockCreateJob).not.toHaveBeenCalled();
     expect(state.documents[0].processing_status).toBe("failed");
@@ -282,10 +287,14 @@ describe("retry extraction, persistence and held job", () => {
     expect(extraction).toMatchObject({ extractionVersion: 2, textSha256: sha(PDF_TEXT), structureStatus: "ready" });
   });
 
-  it("marks the attempt failed on an extraction error and creates no job", async () => {
+  it("marks the attempt failed on an extraction error, records why, and creates no job", async () => {
     mockPdf.fail = true;
-    const { state } = setup();
-    await expect(retry()).resolves.toEqual({ kind: "failed", documentId: DOC, stage: "extraction" });
+    const { state, log } = setup();
+    await expect(retry()).resolves.toEqual({ kind: "failed", documentId: DOC, stage: "extraction", failureCode: "unreadable" });
+    expect(log.audits).toEqual([{
+      company_id: COMPANY, user_id: ADMIN, action: "Document Extraction Failed", entity_type: "policy_document", entity_id: DOC,
+      metadata: { policyId: POLICY, failureCode: "unreadable", trigger: "retry" },
+    }]);
     expect(state.documents[0]).toMatchObject({ processing_status: "failed", extracted_text: null });
     expect(mockCreateJob).not.toHaveBeenCalled();
   });
@@ -366,7 +375,9 @@ describe("retry state safety", () => {
     mockPdf.beforeText = async () => {
       Object.assign(state.documents[0], { processing_status: "extracting", processing_started_at: newerToken });
     };
-    await expect(retry()).resolves.toEqual({ kind: "failed", documentId: DOC, stage: "extraction" });
+    await expect(retry()).resolves.toEqual({ kind: "failed", documentId: DOC, stage: "extraction", failureCode: "processing_error" });
+    // The superseded attempt did not fail the document, so no failure event is recorded for it.
+    expect(log.audits).toEqual([]);
     // Neither the old attempt's "ready" nor its "failed" write matched the newer attempt's row.
     expect(log.updates.filter((u) => u.values.processing_status === "ready" || u.values.processing_status === "failed").map((u) => u.matched)).toEqual([0, 0]);
     expect(state.documents[0]).toMatchObject({ processing_status: "extracting", processing_started_at: newerToken, extracted_text: null, text_sha256: null });

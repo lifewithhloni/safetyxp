@@ -47,6 +47,7 @@ import { processQueuedAiGenerationJobs } from "./ai-job.service";
 import { OpenAIProvider } from "@/services/ai/providers/openai.provider";
 import { MockAIProvider } from "@/services/ai/mock-ai-provider";
 import { PROMPT_VERSION } from "@/services/ai/ai-schemas";
+import { composeLessonContent } from "@/services/ai/generated-package-rules";
 import {
   EXCERPTS,
   POLICY_DOCUMENT_ID,
@@ -147,7 +148,15 @@ describe("AI job worker — provider output contract with an independent source 
     lessons.forEach((lesson, index) => {
       const fixture = validLessonListOutput.lessons[index];
       expect(lesson.description).toBe(fixture.description);
-      expect(lesson.content).toBe(fixture.content);
+      // Phase 8 Task 2: the objectives, the generated body, then its examples and takeaways (campaigns copy only content).
+      expect(lesson.content).toBe(composeLessonContent(fixture.content, fixture.workplaceExamples, fixture.keyTakeaways, fixture.learningObjectives));
+      expect(lesson.content.startsWith("Learning Objective")).toBe(true);
+      expect(lesson.content).toContain(`
+
+${fixture.content}
+
+Workplace examples:
+- `);
       expect(lesson.content).not.toBe(lesson.description);
       expect(lesson.sourceReferences[0].sourceExcerpt).toBe(fixture.sourceReferences[0].sourceExcerpt);
       expect(lesson.sourceReferences[0].sourceDocumentId).toBe(POLICY_DOCUMENT_ID);
@@ -159,7 +168,10 @@ describe("AI job worker — provider output contract with an independent source 
     expect(quiz.map((question) => question.sourceReference.sourceExcerpt)).toEqual(validQuizListOutput.quizQuestions.map((question) => question.sourceReference.sourceExcerpt));
 
     const scenarios = contentOf("scenarios")!.data as Array<{ explanation: string; sourceReference: { sourceExcerpt: string } }>;
-    expect(scenarios[0].explanation).toBe(validScenarioListOutput.scenarios[0].explanation);
+    expect(scenarios[0].explanation.startsWith(`${validScenarioListOutput.scenarios[0].explanation}
+
+Possible consequences:
+- `)).toBe(true);
     expect(scenarios[0].sourceReference.sourceExcerpt).toBe(EXCERPTS.exitsClear);
 
     const flashcards = contentOf("flashcards")!.data as Array<{ back: string; sourceReference: { sourceExcerpt: string } }>;

@@ -3,6 +3,12 @@ import type { NextRequest } from "next/server";
 import { createServerSupabaseClient } from "@/lib/supabase/server";
 import { canTriggerAiGeneration } from "@/services/ai/ai-security.service";
 import {
+  AI_GENERATION_DISABLED_CODE,
+  AI_GENERATION_DISABLED_MESSAGE,
+  AiGenerationDisabledError,
+  isAiGenerationEnabled,
+} from "@/services/ai/ai-generation-switch";
+import {
   checkGenerationSourceReadiness,
   GENERATION_SOURCE_COLUMNS,
   SOURCE_NOT_READY_CODE,
@@ -10,6 +16,7 @@ import {
   type GenerationSourceDocument,
 } from "@/services/ai/generation-source-readiness.service";
 import {
+  APPROVED_PACKAGE_EXISTS_MESSAGE,
   AiJobEnqueueRejectedError,
   AiJobSourcePinError,
   createAiGenerationJob,
@@ -26,6 +33,11 @@ import {
   safeErrorResponse,
   safeForbiddenOrNotFound,
 } from "@/lib/security/api-security";
+
+/** Fixed 503 for a disabled AI generation switch: no configuration details and no Retry-After. */
+function aiGenerationDisabledResponse() {
+  return NextResponse.json({ error: AI_GENERATION_DISABLED_MESSAGE, code: AI_GENERATION_DISABLED_CODE }, { status: 503 });
+}
 
 export async function POST(request: NextRequest) {
   const csrfBlocked = enforceSameOriginForMutations(request);
@@ -55,6 +67,13 @@ export async function POST(request: NextRequest) {
     }
 
     const profile = auth.profile;
+
+    // Phase 8 Stage S1: the central kill switch, after authentication and authorisation (so callers
+    // without access still get 401/403) and before the body or any data is read. Nothing is created
+    // or released while AI generation is disabled.
+    if (!isAiGenerationEnabled()) {
+      return aiGenerationDisabledResponse();
+    }
 
     const body = await request.json();
     const policyId = String(body.policyId || "");
@@ -132,6 +151,18 @@ export async function POST(request: NextRequest) {
     // A campaign outside the requester's company or policy is answered like any other foreign resource.
     if (error instanceof AiJobEnqueueRejectedError) {
       return safeForbiddenOrNotFound();
+    }
+
+    // Stage R10.3-2C.5.1: the document already has an approved or published package (refused atomically
+    // by the admission, migration 041: AiJobApprovedPackageError, recognised by its fixed code). Fixed
+    // code and message only: no job id or other record.
+    if (error instanceof Error && (error as { code?: unknown }).code === "APPROVED_PACKAGE_EXISTS") {
+      return NextResponse.json({ error: APPROVED_PACKAGE_EXISTS_MESSAGE, code: "APPROVED_PACKAGE_EXISTS" }, { status: 409 });
+    }
+
+    // The switch went off between the check above and the job service (which checks again).
+    if (error instanceof AiGenerationDisabledError) {
+      return aiGenerationDisabledResponse();
     }
 
     // Stage 2E.3: the document's existing job is unpinned or pinned to other text (it is neither

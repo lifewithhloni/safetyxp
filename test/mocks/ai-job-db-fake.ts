@@ -9,7 +9,25 @@
  *
  * Migration 034 (source pins) is modelled too: the pin check constraint on insert, the immutability
  * trigger on update, and the pin checks in complete_ai_generation_job.
+ *
+ * Migration 035 (daily attempt quotas) is modelled in claim_ai_generation_jobs: both limits are
+ * required, each claim reserves one global and one company attempt for the UTC day of the fake clock
+ * (both or neither), companies over quota are skipped, and the result is the 035 jsonb object.
+ * Counters live in `quotaCounters` (key "global:<day>" or "company:<id>:<day>").
+ *
+ * Migration 036 (bounded locking) is modelled too: candidates are taken one at a time, oldest first,
+ * until the batch is full; a company found over quota is counted once in company_quota_skips and
+ * passed over for the rest of the call. Row locks themselves are not modelled.
+ *
+ * Migration 041 (atomic admission) is modelled as admit_ai_generation_job, in the SQL's order: the
+ * locked document (ownership, readiness and the caller's pin), the policy, the campaign, the
+ * exhaustive APPROVED/PUBLISHED refusal, the active job (pin checks, release on a request), or an
+ * insert. Not modelled: the actor profile check (the fake has no profiles; verified against
+ * PostgreSQL) and the row lock that serialises admission with approval (a single-threaded fake runs
+ * each call to completion, which is the serial order the lock enforces in PostgreSQL).
  */
+
+import { randomUUID } from "node:crypto";
 
 export type FakeRow = Record<string, unknown>;
 export type FakeDbError = { message: string; code?: string };
@@ -32,6 +50,9 @@ export function createAiJobDbFake() {
     audit_logs: [],
     ai_usage_records: [],
   };
+
+  /** Migration 035 counters: "global:<YYYY-MM-DD>" or "company:<companyId>:<YYYY-MM-DD>" -> attempts claimed. */
+  const quotaCounters = new Map<string, number>();
 
   const failures = {
     select: {} as Record<string, FakeDbError>,
@@ -143,7 +164,7 @@ export function createAiJobDbFake() {
   }
 
   const rpcHandlers: Record<string, (args: Record<string, unknown>) => { data: unknown; error: FakeDbError | null }> = {
-    // Models claim_ai_generation_jobs as replaced by migration 017.
+    // Models claim_ai_generation_jobs as replaced by migrations 017, 035 and 036.
     claim_ai_generation_jobs(args) {
       for (const row of tables.ai_generation_jobs) {
         if (!IN_PROGRESS.includes(String(row.status))) continue;
@@ -163,7 +184,16 @@ export function createAiJobDbFake() {
         }
       }
 
-      const candidates = tables.ai_generation_jobs
+      // Migration 035: both daily limits are required positive integers (the SQL raises otherwise,
+      // before anything is claimed or counted).
+      const globalLimit = args.p_global_daily_attempt_limit;
+      const companyLimit = args.p_company_daily_attempt_limit;
+      if (!Number.isInteger(globalLimit) || (globalLimit as number) < 1 || !Number.isInteger(companyLimit) || (companyLimit as number) < 1) {
+        return { data: null, error: { message: "Daily attempt limits must be positive integers", code: "P0001" } };
+      }
+      const day = new Date(clock).toISOString().slice(0, 10);
+
+      const eligible = tables.ai_generation_jobs
         .filter((row) => Number(row.attempt_count) < MAX_ATTEMPTS)
         .filter((row) =>
           (row.status === "QUEUED" && row.generation_requested_at != null
@@ -171,8 +201,29 @@ export function createAiJobDbFake() {
           || (IN_PROGRESS.includes(String(row.status)) && row.lease_expires_at != null && isPast(row.lease_expires_at)
             && Number(row.lease_expiry_count ?? 0) < 1)
         )
-        .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)))
-        .slice(0, Number(args.p_batch_size));
+        .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+
+      const candidates: FakeRow[] = [];
+      // Migration 036: companies found over quota in this call; their other jobs are passed over.
+      const exhaustedCompanies = new Set<string>();
+      let globalQuotaExhausted = false;
+      let companyQuotaSkips = 0;
+      for (const row of eligible) {
+        if (candidates.length >= Number(args.p_batch_size)) break;
+        if (exhaustedCompanies.has(String(row.company_id))) continue;
+        const globalKey = `global:${day}`;
+        const companyKey = `company:${String(row.company_id)}:${day}`;
+        if ((quotaCounters.get(globalKey) ?? 0) >= (globalLimit as number)) { globalQuotaExhausted = true; break; }
+        if ((quotaCounters.get(companyKey) ?? 0) >= (companyLimit as number)) {
+          // Counted once per company, not once per job.
+          companyQuotaSkips += 1;
+          exhaustedCompanies.add(String(row.company_id));
+          continue;
+        }
+        quotaCounters.set(globalKey, (quotaCounters.get(globalKey) ?? 0) + 1);
+        quotaCounters.set(companyKey, (quotaCounters.get(companyKey) ?? 0) + 1);
+        candidates.push(row);
+      }
 
       for (const row of candidates) {
         Object.assign(row, {
@@ -187,7 +238,10 @@ export function createAiJobDbFake() {
         });
       }
 
-      return { data: candidates.map((row) => ({ ...row })), error: null };
+      return {
+        data: { jobs: candidates.map((row) => ({ id: row.id })), global_quota_exhausted: globalQuotaExhausted, company_quota_skips: companyQuotaSkips },
+        error: null,
+      };
     },
 
     advance_ai_generation_job(args) {
@@ -251,6 +305,70 @@ export function createAiJobDbFake() {
       return { data: "completed", error: null };
     },
 
+    // Models admit_ai_generation_job (migration 041).
+    admit_ai_generation_job(args) {
+      const raise = (message: string) => ({ data: null, error: { message, code: "P0001" } });
+      if (args.p_actor_id == null || args.p_company_id == null || args.p_policy_id == null || args.p_policy_document_id == null
+        || typeof args.p_request_generation !== "boolean") {
+        return raise("invalid_request");
+      }
+      if (typeof args.p_source_text_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(args.p_source_text_sha256) || args.p_source_extraction_version !== 2) {
+        return raise("invalid_source_pin");
+      }
+      const document = tables.policy_documents.find((row) => row.id === args.p_policy_document_id);
+      if (!document || document.company_id !== args.p_company_id || document.policy_id !== args.p_policy_id) return raise("not_found");
+      if (document.processing_status !== "ready" || (document.extraction_version ?? null) !== args.p_source_extraction_version
+        || (document.text_sha256 ?? null) !== args.p_source_text_sha256) {
+        return raise("source_not_ready");
+      }
+      const policy = tables.policies.find((row) => row.id === args.p_policy_id);
+      if (!policy || policy.company_id !== args.p_company_id) return raise("not_found");
+      if (args.p_campaign_id != null && !tables.campaigns.some((row) => row.id === args.p_campaign_id && row.company_id === args.p_company_id
+        && (row.policy_id == null || row.policy_id === args.p_policy_id))) {
+        return raise("not_found");
+      }
+      if (tables.ai_generation_jobs.some((row) => row.company_id === args.p_company_id && row.policy_document_id === args.p_policy_document_id
+        && ["APPROVED", "PUBLISHED"].includes(String(row.status)))) {
+        return raise("approved_package_exists");
+      }
+
+      const active = tables.ai_generation_jobs
+        .filter((row) => row.company_id === args.p_company_id && row.policy_id === args.p_policy_id
+          && row.policy_document_id === args.p_policy_document_id && ACTIVE.includes(String(row.status)))
+        .sort((a, b) => String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")) || String(b.id).localeCompare(String(a.id)))[0];
+      if (active) {
+        const hash = active.source_text_sha256 ?? null;
+        const version = active.source_extraction_version ?? null;
+        if (hash === null || version === null || !/^[0-9a-f]{64}$/.test(String(hash)) || version !== 2) return raise("source_pin_missing");
+        if (hash !== args.p_source_text_sha256 || version !== args.p_source_extraction_version) return raise("source_pin_mismatch");
+        let released = false;
+        if (args.p_request_generation && active.status === "QUEUED" && (active.generation_requested_at ?? null) === null) {
+          Object.assign(active, { generation_requested_at: iso(clock), last_message: "Queued for generation.", updated_at: iso(clock) });
+          released = true;
+        }
+        return { data: { jobId: active.id, status: active.status, created: false, released }, error: null };
+      }
+
+      const row: FakeRow = {
+        id: randomUUID(),
+        company_id: args.p_company_id,
+        policy_id: args.p_policy_id,
+        policy_document_id: args.p_policy_document_id,
+        campaign_id: args.p_campaign_id ?? null,
+        created_by: args.p_actor_id,
+        status: "QUEUED",
+        generation_requested_at: args.p_request_generation ? iso(clock) : null,
+        last_message: args.p_request_generation ? "Queued for generation." : "Awaiting a generation request.",
+        source_text_sha256: args.p_source_text_sha256,
+        source_extraction_version: args.p_source_extraction_version,
+      };
+      if (violatesActiveJobIndex(row)) {
+        return { data: null, error: { code: "23505", message: 'duplicate key value violates unique constraint "idx_ai_generation_jobs_one_active_per_document"' } };
+      }
+      tables.ai_generation_jobs.push(row);
+      return { data: { jobId: row.id, status: "QUEUED", created: true, released: false }, error: null };
+    },
+
     fail_ai_generation_job(args) {
       const row = job(args.p_job_id);
       if (!row || row.worker_token !== args.p_worker_token || !IN_PROGRESS.includes(String(row.status))) {
@@ -279,6 +397,7 @@ export function createAiJobDbFake() {
   return {
     client: { from, rpc },
     tables,
+    quotaCounters,
     failures,
     hooks,
     rpcCalls,

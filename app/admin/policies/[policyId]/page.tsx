@@ -13,8 +13,11 @@ import {
 } from "@/services/admin/policy-management.service";
 import {
   EmployeeAccessError,
+  getCompanyAdminSupabase,
   redirectForEmployeeAccessError,
 } from "@/services/admin/employee-management.service";
+import { PolicyGenerationPanel, type PolicyGenerationStatesState } from "@/components/admin/policy-generation-panel";
+import { readPolicyGenerationStates } from "@/services/ai/policy-generation-state.service";
 
 type PageProps = {
   params: Promise<{ policyId: string }>;
@@ -48,6 +51,25 @@ function PolicyLoadError() {
 async function readPolicyDetail(policyId: string): Promise<{ detail: PolicyDetail; readAt: number }> {
   const detail = await getCompanyPolicyDetail(policyId);
   return { detail, readAt: Date.now() };
+}
+
+/**
+ * Phase 10 Stage R10.3-2C.5: the AI generation state of the policy's documents (read-only service,
+ * company from the verified profile). Contained: any failure is a section-level "error" that offers
+ * no generation action, and never affects the rest of the policy page.
+ */
+async function readGenerationStates(detail: PolicyDetail): Promise<PolicyGenerationStatesState> {
+  try {
+    const { profile } = await getCompanyAdminSupabase();
+    const result = await readPolicyGenerationStates({
+      verifiedCompanyId: profile.company_id,
+      policyId: detail.policy.id,
+      documentIds: detail.documents.map((document) => document.id),
+    });
+    return result.kind === "found" ? { kind: "found", states: result.documents } : { kind: "error" };
+  } catch {
+    return { kind: "error" };
+  }
 }
 
 export default async function PolicyDetailPage({ params }: PageProps) {
@@ -85,6 +107,7 @@ export default async function PolicyDetailPage({ params }: PageProps) {
   }
 
   const { policy, documents } = detail;
+  const generationStates = await readGenerationStates(detail);
 
   return (
     <AdminShell title={policy.title} description="Policy details and documents." breadcrumb={["Admin", "Policies", policy.title]}>
@@ -114,6 +137,8 @@ export default async function PolicyDetailPage({ params }: PageProps) {
             <h3 id="policy-documents-heading" className="text-lg font-semibold text-slate-900">Documents</h3>
             <PolicyDocumentList documents={documents} now={readAt} policyId={policy.id} />
           </section>
+
+          <PolicyGenerationPanel policyId={policy.id} documents={documents} states={generationStates} />
         </div>
       </PageContainer>
     </AdminShell>

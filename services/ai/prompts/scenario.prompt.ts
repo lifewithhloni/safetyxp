@@ -9,10 +9,13 @@ ${securityRules}
 Generate realistic workplace scenarios based ONLY on the supplied policy text.
 
 Return a JSON object with exactly one key, "scenarios", whose value is an array of scenario objects:
-{ "scenarios": [ { id, title, situation, options[], correctResponse, explanation, learningObjective, sourceReference, xpReward, status } ] }
+{ "scenarios": [ { id, title, situation, options[], correctResponse, explanation, learningObjective, sourceReference, xpReward, status, consequences[] } ] }
 
 Field rules:
 ${buildItemCountRule("scenarios")}
+- situation is a realistic workplace situation that ends with a decision the employee has to make; options are the possible decisions and correctResponse is the recommended safe response.
+- No two options may be the same.
+- consequences has exactly one { option, consequence } for every option; option repeats that option's text exactly and consequence says, in one sentence, what could happen if the employee chose it. Keep it plausible and general: never invent penalties, statistics, injuries to named people or company procedures.
 - options has at least two responses; correctResponse must equal one of the options exactly.
 - explanation is your own words explaining why the response is correct under the policy.
 - xpReward is an integer from 1 to 200.

@@ -8,6 +8,11 @@ import {
   POLICY_DOCUMENT_MAX_SIZE_LABEL,
   POLICY_DOCUMENT_UPLOAD_ERRORS,
 } from "@/lib/uploads/policy-document-upload-limits";
+import {
+  DOCUMENT_EXTRACTION_FAILURE_MESSAGES,
+  isDocumentExtractionFailureCode,
+  type DocumentExtractionFailureCode,
+} from "@/lib/uploads/document-extraction-failure";
 
 export { POLICY_DOCUMENT_MAX_BYTES };
 
@@ -37,7 +42,7 @@ export const UPLOAD_MESSAGES = {
 export type ExtractionStatus = "ready" | "failed";
 
 export type UploadOutcome =
-  | { kind: "uploaded"; documentId: string; extractionStatus: ExtractionStatus }
+  | { kind: "uploaded"; documentId: string; extractionStatus: ExtractionStatus; failureCode?: DocumentExtractionFailureCode }
   | { kind: "login"; location: string }
   | { kind: "error"; message: string }
   | { kind: "busy" };
@@ -140,7 +145,13 @@ export async function uploadPolicyDocument({
       const documentId = field(body, "documentId");
       const extractionStatus = field(body, "extractionStatus");
       if (typeof documentId === "string" && (extractionStatus === "ready" || extractionStatus === "failed")) {
-        return { kind: "uploaded", documentId, extractionStatus };
+        const failureCode = field(body, "failureCode");
+        return {
+          kind: "uploaded",
+          documentId,
+          extractionStatus,
+          ...(extractionStatus === "failed" && isDocumentExtractionFailureCode(failureCode) ? { failureCode } : {}),
+        };
       }
       return { kind: "error", message: UPLOAD_MESSAGES.incomplete };
     }
@@ -180,7 +191,7 @@ export async function uploadPolicyDocument({
 export type UploadViewState =
   | { status: "idle" }
   | { status: "uploading"; fileName: string }
-  | { status: "uploaded"; fileName: string; extractionStatus: ExtractionStatus }
+  | { status: "uploaded"; fileName: string; extractionStatus: ExtractionStatus; failureCode?: DocumentExtractionFailureCode }
   | { status: "error"; message: string };
 
 type UploadViewProps = {
@@ -255,7 +266,10 @@ export function PolicyDocumentUploadView({ state, selectedFileName, warning, inp
           <AlertTriangle aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0" />
           <span>
             <span className="font-semibold">{state.fileName}</span> was uploaded, but text extraction failed. The document is
-            saved, but its text could not be read. Check that the file is a readable, text-based PDF or DOCX.
+            saved, but its text could not be read.{" "}
+            {state.failureCode
+              ? DOCUMENT_EXTRACTION_FAILURE_MESSAGES[state.failureCode]
+              : "Check that the file is a readable, text-based PDF or DOCX."}
           </span>
         </p>
       ) : null}
@@ -281,7 +295,16 @@ export function resolveUploadOutcome(outcome: UploadOutcome, fileName: string, c
 } {
   switch (outcome.kind) {
     case "uploaded":
-      return { state: { status: "uploaded", fileName, extractionStatus: outcome.extractionStatus }, refresh: true, navigateTo: null };
+      return {
+        state: {
+          status: "uploaded",
+          fileName,
+          extractionStatus: outcome.extractionStatus,
+          ...(outcome.failureCode ? { failureCode: outcome.failureCode } : {}),
+        },
+        refresh: true,
+        navigateTo: null,
+      };
     case "login":
       return { state: current, refresh: false, navigateTo: outcome.location };
     case "error":

@@ -1,12 +1,4 @@
-import type {
-  GeneratedContentPackage,
-  QuizQuestion,
-  ScenarioChallenge,
-  LearningModule,
-  FlashcardItem,
-  PolicySummary,
-  KeyRule,
-} from "@/types/ai-content";
+import type { GeneratedContentPackage } from "@/types/ai-content";
 
 /**
  * Phase 8 Stage 2C: the approved number of items each list generation must return, inclusive.
@@ -118,13 +110,19 @@ export function ruleSharesWordsWithExcerpt(rule: string, excerpt: string): boole
  * Run after validateSourceExcerpts, which proves the excerpt is a genuine passage.
  */
 export function validateKeyRuleEvidenceRelevance(items: { label: string; rule: string; excerpt: string | undefined }[]): string[] {
-  const errors: string[] = [];
-  for (const item of items) {
-    if (!item.excerpt || !ruleSharesWordsWithExcerpt(item.rule, item.excerpt)) {
-      errors.push(`${item.label} source excerpt does not support the rule.`);
-    }
-  }
-  return errors;
+  return findKeyRuleRelevanceFailures(items).map((index) => `${items[index].label} source excerpt does not support the rule.`);
+}
+
+/**
+ * CP6 diagnostics: the same relevance rule as validateKeyRuleEvidenceRelevance, returning the indices
+ * of the failing items (in input order) instead of messages. The rule itself is unchanged.
+ */
+export function findKeyRuleRelevanceFailures(items: readonly { rule: string; excerpt: string | undefined }[]): number[] {
+  const failures: number[] = [];
+  items.forEach((item, index) => {
+    if (!item.excerpt || !ruleSharesWordsWithExcerpt(item.rule, item.excerpt)) failures.push(index);
+  });
+  return failures;
 }
 
 /** Words in an excerpt: whitespace-separated tokens that contain at least one letter or digit. */
@@ -145,28 +143,56 @@ export function validateSourceExcerpts(
   items: { label: string; excerpt: string | undefined }[],
   sourceText: string
 ): string[] {
-  const errors: string[] = [];
-  if (!sourceText || sourceText.trim().length === 0) {
-    errors.push("Source text is unavailable for excerpt verification.");
-    return errors;
-  }
+  return sourceExcerptMessages(items, findSourceExcerptFailures(items, sourceText));
+}
+
+/** CP6 diagnostics: the four item outcomes of the excerpt rule, as stable codes. */
+export type SourceExcerptFailureReason = "excerpt_empty" | "excerpt_omission_marker" | "excerpt_too_short" | "excerpt_not_found";
+export type SourceExcerptCheckResult = {
+  /** The source text was missing or blank: no item was checked. */
+  sourceUnavailable: boolean;
+  /** Failing items in input order, each with exactly one reason (the first rule it breaks). */
+  failures: Array<{ index: number; reason: SourceExcerptFailureReason }>;
+};
+
+/**
+ * CP6 diagnostics: the same excerpt rule as validateSourceExcerpts (same order of tests, same
+ * normalisation, same minimum length), returning item indices and reason codes instead of messages.
+ */
+export function findSourceExcerptFailures(items: readonly { excerpt: string | undefined }[], sourceText: string): SourceExcerptCheckResult {
+  if (!sourceText || sourceText.trim().length === 0) return { sourceUnavailable: true, failures: [] };
   const normalizedSource = normalizeForExcerptCheck(sourceText);
   const normalizedMarker = normalizeForExcerptCheck(LEGACY_OMISSION_MARKER);
-  for (const item of items) {
+  const failures: SourceExcerptCheckResult["failures"] = [];
+  items.forEach((item, index) => {
     if (!item.excerpt || item.excerpt.trim().length === 0) {
-      errors.push(`${item.label} has an empty source excerpt.`);
-      continue;
+      failures.push({ index, reason: "excerpt_empty" });
+      return;
     }
     const normalizedExcerpt = normalizeForExcerptCheck(item.excerpt);
     if (normalizedExcerpt.includes(normalizedMarker)) {
-      errors.push(`${item.label} source excerpt cites an omission marker, not policy text.`);
+      failures.push({ index, reason: "excerpt_omission_marker" });
     } else if (countExcerptWords(item.excerpt) < MIN_SOURCE_EXCERPT_WORDS) {
-      errors.push(`${item.label} source excerpt is shorter than ${MIN_SOURCE_EXCERPT_WORDS} words.`);
+      failures.push({ index, reason: "excerpt_too_short" });
     } else if (!normalizedSource.includes(normalizedExcerpt)) {
-      errors.push(`${item.label} source excerpt not found in source document.`);
+      failures.push({ index, reason: "excerpt_not_found" });
     }
-  }
-  return errors;
+  });
+  return { sourceUnavailable: false, failures };
+}
+
+/** The established messages for a structured excerpt result (validateSourceExcerpts' output, unchanged). */
+export function sourceExcerptMessages(items: readonly { label: string }[], result: SourceExcerptCheckResult): string[] {
+  if (result.sourceUnavailable) return ["Source text is unavailable for excerpt verification."];
+  return result.failures.map(({ index, reason }) => {
+    const label = items[index].label;
+    switch (reason) {
+      case "excerpt_empty": return `${label} has an empty source excerpt.`;
+      case "excerpt_omission_marker": return `${label} source excerpt cites an omission marker, not policy text.`;
+      case "excerpt_too_short": return `${label} source excerpt is shorter than ${MIN_SOURCE_EXCERPT_WORDS} words.`;
+      case "excerpt_not_found": return `${label} source excerpt not found in source document.`;
+    }
+  });
 }
 
 export function validateGeneratedContent(content: GeneratedContentPackage): { valid: boolean; errors: string[] } {

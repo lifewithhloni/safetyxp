@@ -57,6 +57,15 @@ describe("middleware matcher", () => {
     expect(runsOn(pathname)).toBe(true);
   });
 
+  it.each([
+    "/lesson/11111111-1111-4111-8111-111111111111",
+    "/quick-check/11111111-1111-4111-8111-111111111111",
+    "/scenario/11111111-1111-4111-8111-111111111111",
+    "/mission-complete/11111111-1111-4111-8111-111111111111",
+  ])("runs on the dynamic employee route %s", (pathname) => {
+    expect(runsOn(pathname)).toBe(true);
+  });
+
   it.each(["/_next/static/chunk.js", "/_next/image", "/favicon.ico", "/logo.svg", "/hero.png"])(
     "keeps the existing static-asset exclusion: %s",
     (pathname) => {
@@ -99,6 +108,31 @@ describe("middleware behaviour is unchanged for the routes it still runs on", ()
 
     expect(response.status).toBe(307);
     expect(response.headers.get("location")).toBe("https://example.com/login?redirect=%2Fadmin%2Fpolicies%2Fpolicy-1");
+  });
+
+  it.each([
+    "/today",
+    "/lesson",
+    "/lesson/11111111-1111-4111-8111-111111111111",
+    "/quick-check/11111111-1111-4111-8111-111111111111",
+    "/scenario/11111111-1111-4111-8111-111111111111",
+    "/mission-complete/11111111-1111-4111-8111-111111111111",
+    "/certificates",
+    "/profile",
+  ])("fails closed for the protected route %s when it cannot check the session", async (pathname) => {
+    withoutSupabaseConfig();
+    const response = await middleware(new NextRequest(`https://example.com${pathname}`));
+
+    expect(response.status).toBe(307);
+    expect(response.headers.get("location")).toBe(`https://example.com/login?redirect=${encodeURIComponent(pathname)}`);
+  });
+
+  it.each(["/", "/lessonx", "/rewards"])("does not redirect the unprotected path %s when it cannot check the session", async (pathname) => {
+    withoutSupabaseConfig();
+    const response = await middleware(new NextRequest(`https://example.com${pathname}`));
+
+    expect(response.headers.get("x-middleware-next")).toBe("1");
+    expect(response.headers.get("location")).toBeNull();
   });
 
   it("still passes API requests through to their route handlers", async () => {

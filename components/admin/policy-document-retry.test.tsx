@@ -16,6 +16,7 @@ import {
   type RetryResultTone,
   type RetryViewState,
 } from "./policy-document-retry";
+import { DOCUMENT_EXTRACTION_FAILURE_MESSAGES } from "@/lib/uploads/document-extraction-failure";
 
 const POLICY = "11111111-1111-4111-8111-111111111111";
 const DOC = "22222222-2222-4222-8222-222222222222";
@@ -84,6 +85,8 @@ describe("retry response contract", () => {
     ["ready, structure stored as failed, held job", ready({ structureStatus: "failed" }), { tone: "warning", message: RETRY_MESSAGES.structureFailed }],
     ["ready, structure not persisted, no job", ready({ structureStatus: "not_persisted", jobId: null, jobStatus: "not_created" }), { tone: "warning", message: RETRY_MESSAGES.notPrepared }],
     ["ready, structure persisted, job not created", ready({ jobId: null, jobStatus: "not_created" }), { tone: "warning", message: RETRY_MESSAGES.notPrepared }],
+    ["extraction failed with a known code", json(200, { success: true, documentId: DOC, extractionStatus: "failed", failureCode: "no_text" }), { tone: "error", message: `Text extraction failed again. ${DOCUMENT_EXTRACTION_FAILURE_MESSAGES.no_text}`, refresh: true }],
+    ["extraction failed with an unknown code", json(200, { success: true, documentId: DOC, extractionStatus: "failed", failureCode: "<b>x</b>" }), { tone: "error", message: RETRY_MESSAGES.extractionFailed, refresh: true }],
     ["extraction failed", json(200, { success: true, documentId: DOC, extractionStatus: "failed" }), { tone: "error", message: RETRY_MESSAGES.extractionFailed }],
   ])("%s", async (_label, response, expected) => {
     const { fetcher } = fakeFetch(() => response);

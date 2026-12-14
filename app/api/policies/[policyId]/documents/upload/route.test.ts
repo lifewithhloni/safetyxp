@@ -49,6 +49,7 @@ jest.mock("@/services/ai/ai-job.service", () => ({
 }));
 
 import { POST } from "./route";
+import { DocumentExtractionError } from "@/lib/uploads/document-extraction-failure";
 import { StorageApiError, StorageUnknownError } from "@supabase/storage-js";
 import {
   PLATFORM_REQUEST_BODY_LIMIT_BYTES,
@@ -730,6 +731,28 @@ describe("policy document upload route — file signature validation (E2.3.2.4 S
       }
       expect(new Set(inputs.map((input) => input.policyDocumentId)).size).toBe(4);
       expect(createAiGenerationJob).toHaveBeenCalledTimes(4);
+    });
+
+    it("returns only the fixed failure code and audits it once, with ids from the verified profile", async () => {
+      arrangeS3();
+      const audit = jest.fn(async () => ({ error: null })) as unknown as jest.MockedFunction<(row: Record<string, unknown>) => Promise<{ error: unknown }>>;
+      const base = supabaseAdmin.from.getMockImplementation()!;
+      supabaseAdmin.from.mockImplementation((table: string) => (table === "audit_logs" ? { insert: audit } : base(table)));
+      extractAndPersistDocumentText.mockImplementation(async () => {
+        throw new DocumentExtractionError("secret parser detail", "no_text", true);
+      });
+
+      const response = await POST(makeUploadRequest(pdf()), params);
+      const body = await response.json();
+
+      expect(response.status).toBe(201);
+      expect(body).toEqual({ success: true, documentId: expect.any(String), jobId: null, extractionStatus: "failed", failureCode: "no_text" });
+      expect(audit).toHaveBeenCalledTimes(1);
+      expect(audit.mock.calls[0][0]).toEqual({
+        company_id: "company-a", user_id: adminProfile.id, action: "Document Extraction Failed", entity_type: "policy_document",
+        entity_id: body.documentId, metadata: { policyId: "policy-1", failureCode: "no_text", trigger: "upload" },
+      });
+      expect(createAiGenerationJob).not.toHaveBeenCalled();
     });
 
     it.each([

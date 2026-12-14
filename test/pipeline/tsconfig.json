@@ -1,0 +1,18 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "baseUrl": "../..",
+    "incremental": false,
+    "plugins": [],
+    "paths": {
+      "server-only": ["./test/mocks/server-only.ts"],
+      "next/headers": ["./test/pipeline/next-stubs.tsx"],
+      "next/navigation": ["./test/pipeline/next-stubs.tsx"],
+      "@/components/layout/app-shell": ["./test/pipeline/next-stubs.tsx"],
+      "@/features/admin/admin-shell": ["./test/pipeline/next-stubs.tsx"],
+      "@/*": ["./*"]
+    }
+  },
+  "include": ["../../**/*.ts", "../../**/*.tsx"],
+  "exclude": ["../../node_modules", "../../.next"]
+}

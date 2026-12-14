@@ -29,6 +29,7 @@ jest.mock("@/services/ai/ai-provider-factory", () => {
 import { AIProviderConfigurationError, assertAIProviderConfiguration, getAIProvider } from "@/services/ai/ai-provider-factory";
 import {
   AI_JOB_MAX_ATTEMPTS,
+  AiJobApprovedPackageError,
   AiJobEnqueueRejectedError,
   createAiGenerationJob,
   processAiGenerationJob,
@@ -106,8 +107,8 @@ const jobRow = () => db.tables.ai_generation_jobs.find((row) => row.id === "job-
 
 /** Claims the seeded job directly so tests can drive processAiGenerationJob with a known token. */
 async function claim(token = "11111111-1111-4111-8111-111111111111") {
-  const result = await db.client.rpc("claim_ai_generation_jobs", { p_worker_token: token, p_batch_size: 1, p_lease_seconds: 600 });
-  expect((result.data as unknown[]).length).toBe(1);
+  const result = await db.client.rpc("claim_ai_generation_jobs", { p_worker_token: token, p_batch_size: 1, p_lease_seconds: 600, p_global_daily_attempt_limit: 1000, p_company_daily_attempt_limit: 1000 });
+  expect((result.data as { jobs: unknown[] }).jobs.length).toBe(1);
   return token;
 }
 
@@ -275,7 +276,7 @@ describe("processAiGenerationJob — stale workers and leases", () => {
     // While the stale worker is generating, its lease expires and another worker reclaims the job.
     jest.spyOn(provider, "generateSummary").mockImplementation(async (...args) => {
       db.advanceClock(601_000);
-      await db.client.rpc("claim_ai_generation_jobs", { p_worker_token: newToken, p_batch_size: 1, p_lease_seconds: 600 });
+      await db.client.rpc("claim_ai_generation_jobs", { p_worker_token: newToken, p_batch_size: 1, p_lease_seconds: 600, p_global_daily_attempt_limit: 1000, p_company_daily_attempt_limit: 1000 });
       return MockAIProvider.prototype.generateSummary.apply(provider, args);
     });
 
@@ -292,7 +293,7 @@ describe("processAiGenerationJob — stale workers and leases", () => {
     const staleToken = await claim("11111111-1111-4111-8111-111111111111");
     jest.spyOn(provider, "validateContentGrounding").mockImplementation(async (...args) => {
       db.advanceClock(601_000);
-      await db.client.rpc("claim_ai_generation_jobs", { p_worker_token: "44444444-4444-4444-8444-444444444444", p_batch_size: 1, p_lease_seconds: 600 });
+      await db.client.rpc("claim_ai_generation_jobs", { p_worker_token: "44444444-4444-4444-8444-444444444444", p_batch_size: 1, p_lease_seconds: 600, p_global_daily_attempt_limit: 1000, p_company_daily_attempt_limit: 1000 });
       return MockAIProvider.prototype.validateContentGrounding.apply(provider, args);
     });
 
@@ -449,10 +450,11 @@ describe("createAiGenerationJob", () => {
   const input = { companyId: "company-a", policyId: "policy-1", policyDocumentId: "doc-1", createdBy: "admin-1", requestGeneration: true };
   beforeEach(seedDocument);
 
-  it("throws instead of creating a duplicate job when the existing-job lookup fails", async () => {
-    db.failures.select.ai_generation_jobs = { message: "timeout" };
+  // R10.3-2C.5.1: the lookup, release and insert are one admission (migration 041); its failure is one error.
+  it("throws instead of creating a duplicate job when the admission fails", async () => {
+    db.failures.rpc.admit_ai_generation_job = { message: "timeout" };
 
-    await expect(createAiGenerationJob(input)).rejects.toThrow("Failed to check for an existing AI generation job");
+    await expect(createAiGenerationJob(input)).rejects.toThrow("Failed to create AI generation job: timeout");
     expect(db.tables.ai_generation_jobs).toHaveLength(0);
   });
 
@@ -480,13 +482,11 @@ describe("createAiGenerationJob — concurrent enqueue", () => {
   const input = { companyId: "company-a", policyId: "policy-1", policyDocumentId: "doc-1", createdBy: "admin-1", requestGeneration: true };
   beforeEach(seedDocument);
 
-  it("returns the winning job when a concurrent request inserts first", async () => {
-    // Another request's insert lands between this request's existence check and its insert.
-    db.hooks.beforeInsert = (table) => {
-      if (table === "ai_generation_jobs" && db.tables.ai_generation_jobs.length === 0) {
-        db.tables.ai_generation_jobs.push({ ...input, id: "job-winner", company_id: "company-a", policy_id: "policy-1", policy_document_id: "doc-1", status: "QUEUED", generation_requested_at: db.iso(db.now()), ...sourcePinFor(SOURCE_TEXT) });
-      }
-    };
+  // R10.3-2C.5.1: the check and the insert are one atomic admission (migration 041), serialised in
+  // PostgreSQL on the document row, so a competing request's job can only exist before this one runs.
+  // The interleavings themselves are proven against PostgreSQL by the 041 concurrency harness.
+  it("returns the job another request created first", async () => {
+    db.tables.ai_generation_jobs.push({ ...input, id: "job-winner", company_id: "company-a", policy_id: "policy-1", policy_document_id: "doc-1", status: "QUEUED", generation_requested_at: db.iso(db.now()), ...sourcePinFor(SOURCE_TEXT) });
 
     await expect(createAiGenerationJob(input)).resolves.toEqual({ jobId: "job-winner", status: "QUEUED" });
     expect(db.tables.ai_generation_jobs.map((row) => row.id)).toEqual(["job-winner"]);
@@ -509,13 +509,23 @@ describe("createAiGenerationJob — concurrent enqueue", () => {
     expect(db.tables.ai_generation_jobs).toHaveLength(1);
   });
 
-  it.each(["APPROVED", "PUBLISHED", "REJECTED"])("allows a new generation once the previous job's review is %s", async (status) => {
+  // R10.3-2C.5.1 (owner decision): an approved or published package blocks every further generation.
+  it.each(["APPROVED", "PUBLISHED"])("refuses a new generation once a package is %s, creating nothing", async (status) => {
     seed({ job: { status } });
+
+    await expect(createAiGenerationJob(input)).rejects.toBeInstanceOf(AiJobApprovedPackageError);
+    expect(db.tables.ai_generation_jobs).toHaveLength(1);
+    expect(db.tables.audit_logs).toHaveLength(0);
+  });
+
+  it("allows a new generation once the previous job's review is REJECTED", async () => {
+    seed({ job: { status: "REJECTED" } });
 
     const result = await createAiGenerationJob(input);
 
     expect(result).toEqual({ jobId: expect.not.stringMatching(/^job-1$/), status: "QUEUED" });
     expect(db.tables.ai_generation_jobs).toHaveLength(2);
+    expect(db.tables.ai_generation_jobs[0]).toMatchObject({ id: "job-1", status: "REJECTED" });
   });
 
   it("allows a new job once the previous one has FAILED", async () => {
@@ -527,18 +537,19 @@ describe("createAiGenerationJob — concurrent enqueue", () => {
     expect(db.tables.ai_generation_jobs).toHaveLength(2);
   });
 
-  it("surfaces non-conflict insert errors instead of retrying", async () => {
-    db.failures.insert.ai_generation_jobs = { message: "permission denied", code: "42501" };
+  it("surfaces admission errors instead of retrying", async () => {
+    db.failures.rpc.admit_ai_generation_job = { message: "permission denied", code: "42501" };
 
     await expect(createAiGenerationJob(input)).rejects.toThrow("Failed to create AI generation job: permission denied");
+    expect(db.rpcCalls.filter((call) => call.name === "admit_ai_generation_job")).toHaveLength(1);
   });
 
-  it("gives up with an error if the conflicting job keeps changing state", async () => {
-    // Every insert conflicts, but the conflicting job is never visible as active afterwards.
-    db.failures.insert.ai_generation_jobs = { message: "duplicate key value", code: "23505" };
+  it("a unique-index conflict inside the admission is an error, never a second job or a retry", async () => {
+    db.failures.rpc.admit_ai_generation_job = { message: "duplicate key value", code: "23505" };
 
-    await expect(createAiGenerationJob(input)).rejects.toThrow("kept conflicting");
+    await expect(createAiGenerationJob(input)).rejects.toThrow("Failed to create AI generation job: duplicate key value");
     expect(db.tables.ai_generation_jobs).toHaveLength(0);
+    expect(db.rpcCalls.filter((call) => call.name === "admit_ai_generation_job")).toHaveLength(1);
   });
 });
 
@@ -642,12 +653,13 @@ describe("explicit generation requests (017)", () => {
     expect(db.tables.audit_logs).toHaveLength(0);
   });
 
-  it("surfaces a failure to record the request", async () => {
+  it("surfaces a failure to record the request (the admission rolls back)", async () => {
     seed({ job: { generation_requested_at: null } });
-    db.failures.update.ai_generation_jobs = { message: "timeout" };
+    db.failures.rpc.admit_ai_generation_job = { message: "timeout" };
 
-    await expect(createAiGenerationJob({ ...request, requestGeneration: true })).rejects.toThrow("Failed to request AI generation");
+    await expect(createAiGenerationJob({ ...request, requestGeneration: true })).rejects.toThrow("Failed to create AI generation job: timeout");
     expect(jobRow().generation_requested_at).toBeNull();
+    expect(db.tables.audit_logs).toHaveLength(0);
   });
 });
 

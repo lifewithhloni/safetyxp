@@ -117,6 +117,11 @@ describe("retry route: outcomes", () => {
     expect(await json(await POST(request(), params()))).toEqual({ status: 200, body: { success: true, documentId: DOC, extractionStatus: "failed" } });
   });
 
+  it("returns only the fixed failure code when the extraction failure was classified", async () => {
+    mockRetry.mockResolvedValue({ kind: "failed", documentId: DOC, stage: "extraction", failureCode: "no_text" });
+    expect(await json(await POST(request(), params()))).toEqual({ status: 200, body: { success: true, documentId: DOC, extractionStatus: "failed", failureCode: "no_text" } });
+  });
+
   it("returns the extracted result with the held job", async () => {
     expect(await json(await POST(request(), params()))).toEqual({
       status: 200, body: { success: true, documentId: DOC, extractionStatus: "ready", structureStatus: "ready", jobId: "job-1", jobStatus: "held" },

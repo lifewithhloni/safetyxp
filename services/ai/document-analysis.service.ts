@@ -19,6 +19,7 @@ import {
   type StructurePersistenceResult,
 } from "@/services/ai/document-structure-persistence.service";
 import { readValidatedStoredPolicyDocument } from "@/services/ai/stored-policy-document.service";
+import { DocumentExtractionError, type DocumentExtractionFailureCode } from "@/lib/uploads/document-extraction-failure";
 
 type UploadLikeFile = { name: string; type: string; content: string };
 
@@ -118,14 +119,39 @@ function assertMatchesVerifiedCount(reported: number, verified: number) {
   if (reported !== verified) throw new Error(DOCUMENT_EXTRACTION_LIMIT_MESSAGES.pageTreeUnverifiable);
 }
 
-async function extractPdf(buffer: Buffer): Promise<{ text: string; pageSpans: PageSpanHint[]; pageCount: number }> {
+/** Where an extraction attempt currently is; used only to classify a failure. */
+type ExtractionProgress = { stage: "read" | "parse" | "load_parser" | "save" };
+
+const TEXT_TOO_SHORT_MESSAGE = "Extracted text is empty or too short to be useful.";
+const UNSUPPORTED_TYPE_PREFIX = "Unsupported file type: ";
+
+/**
+ * The fixed failure code for an extraction error. A failure to load the parser itself is ours, not the
+ * document's. Stored-file errors are recognised by their fixed name and code.
+ */
+function classifyExtractionFailure(error: unknown, stage: ExtractionProgress["stage"]): DocumentExtractionFailureCode {
+  const { name, code, message } = (typeof error === "object" && error !== null ? error : {}) as { name?: unknown; code?: unknown; message?: unknown };
+  if (name === "StoredPolicyDocumentError") {
+    return code === "stored_download_failed" || code === "stored_document_not_found" ? "storage_unavailable" : "stored_file_invalid";
+  }
+  if (message === DOCUMENT_EXTRACTION_LIMIT_MESSAGES.tooManyPages) return "too_many_pages";
+  if (message === DOCUMENT_EXTRACTION_LIMIT_MESSAGES.textTooLong) return "text_too_long";
+  if (message === TEXT_TOO_SHORT_MESSAGE) return "no_text";
+  if (typeof message === "string" && message.startsWith(UNSUPPORTED_TYPE_PREFIX)) return "unsupported_type";
+  if (stage === "read") return "storage_unavailable";
+  return stage === "parse" ? "unreadable" : "processing_error";
+}
+
+async function extractPdf(buffer: Buffer, progress: ExtractionProgress): Promise<{ text: string; pageSpans: PageSpanHint[]; pageCount: number }> {
   const verifiedPages = verifiedPdfPageCount(buffer);
 
   // The worker must be registered before pdf-parse (and pdf.js) are loaded or any parser is created.
+  progress.stage = "load_parser";
   await ensurePdfWorkerRegistered();
 
   // pdf-parse v2 uses a class-based API: new PDFParse(options).getText()
   const { PDFParse } = await import("pdf-parse");
+  progress.stage = "parse";
   const parser = new PDFParse({ data: buffer });
 
   try {
@@ -182,8 +208,10 @@ function logExtractionFailureInDevelopment(error: unknown, fileType: string) {
  * reads no image (verified in document-extraction-v2.test.ts); the image converter never reads image
  * bytes either. External file access stays disabled. Nothing HTML is produced, stored or rendered.
  */
-async function extractDocx(buffer: Buffer): Promise<{ text: string; blocks: BlockHint[] }> {
+async function extractDocx(buffer: Buffer, progress: ExtractionProgress): Promise<{ text: string; blocks: BlockHint[] }> {
+  progress.stage = "load_parser";
   const mammoth = await import("mammoth");
+  progress.stage = "parse";
   let documentModel: MammothNode | null = null;
   await mammoth.convertToHtml(
     { buffer },
@@ -244,8 +272,9 @@ async function updatePolicyDocument(policyDocumentId: string, values: PolicyDocu
 
 /**
  * Extracts a policy document's text and persists it to policy_documents.extracted_text. Resolves
- * only after the text and the "ready" status are saved; any failure rejects with the original error
- * after marking the document "failed".
+ * only after the text and the "ready" status are saved; any failure rejects with a
+ * DocumentExtractionError (the original message plus a fixed, content-free code) after marking the
+ * document "failed".
  *
  * `fileBytes`, when given, are the exact bytes the caller already validated and stored at
  * `storagePath`; they are read (never modified or kept) instead of downloading the object again.
@@ -281,9 +310,10 @@ export async function extractAndPersistDocumentText(input: {
       failure_scope: "persistence",
       file_type: fileTypeTag,
     });
-    throw err;
+    throw new DocumentExtractionError(err instanceof Error ? err.message : "Extraction failed.", "processing_error", false);
   }
 
+  const progress: ExtractionProgress = { stage: "read" };
   try {
     // A Buffer view over the caller's bytes (no copy). pdf-parse copies a Buffer into its own
     // Uint8Array before pdf.js sees it, and mammoth only reads it, so the caller's bytes stay intact.
@@ -292,27 +322,28 @@ export async function extractAndPersistDocumentText(input: {
       // R2: a document read back from Storage is validated as strictly as an upload, using its own
       // database row (company, policy, path, name, type, size); the bytes are the validated bytes.
       : await readValidatedStoredPolicyDocument(input);
+    progress.stage = "parse";
     let text: string;
     let format: "pdf" | "docx";
     let pageCount: number | null = null;
     let hints: { blocks?: BlockHint[]; pages?: PageSpanHint[] };
 
     if (input.fileType === "application/pdf") {
-      const pdf = await extractPdf(buffer);
+      const pdf = await extractPdf(buffer, progress);
       ({ text, pageCount } = pdf);
       format = "pdf";
       hints = { pages: pdf.pageSpans };
     } else if (input.fileType === "application/vnd.openxmlformats-officedocument.wordprocessingml.document") {
-      const docx = await extractDocx(buffer);
+      const docx = await extractDocx(buffer, progress);
       text = docx.text;
       format = "docx";
       hints = { blocks: docx.blocks };
     } else {
-      throw new Error(`Unsupported file type: ${input.fileType}`);
+      throw new Error(`${UNSUPPORTED_TYPE_PREFIX}${input.fileType}`);
     }
 
     if (!text || text.trim().length < MIN_EXTRACTED_TEXT_LENGTH) {
-      throw new Error("Extracted text is empty or too short to be useful.");
+      throw new Error(TEXT_TOO_SHORT_MESSAGE);
     }
 
     // Checked on the normalized text, which is exactly what is saved, so normalization cannot be
@@ -321,6 +352,7 @@ export async function extractAndPersistDocumentText(input: {
       throw new Error(DOCUMENT_EXTRACTION_LIMIT_MESSAGES.textTooLong);
     }
 
+    progress.stage = "save";
     // Structure is reported, never required: a structure failure leaves the text ready.
     const extraction = buildExtractionResult({ format, text, pageCount, hints });
 
@@ -340,8 +372,10 @@ export async function extractAndPersistDocumentText(input: {
     saved = { text, extraction };
   } catch (err) {
     const message = err instanceof Error ? err.message : "Extraction failed.";
+    let markedFailed = false;
     try {
       await updatePolicyDocument(input.policyDocumentId, { processing_status: "failed" }, input.attempt);
+      markedFailed = true;
     } catch (statusError) {
       // The document keeps its previous status; the original extraction error is still thrown.
       reportServerError(statusError, {
@@ -358,7 +392,7 @@ export async function extractAndPersistDocumentText(input: {
       file_type: fileTypeTag,
     });
     logExtractionFailureInDevelopment(err, fileTypeTag);
-    throw new Error(message);
+    throw new DocumentExtractionError(message, classifyExtractionFailure(err, progress.stage), markedFailed);
   }
 
   // The text and metadata are saved and the document is "ready". The structure row is written

@@ -15,7 +15,7 @@ jest.mock("openai", () => ({
   default: jest.fn().mockImplementation(() => ({ responses: { create: (args: CreateArgs) => mockCreate(args) } })),
 }));
 
-import { OpenAIProvider, PROVIDER_OUTPUT_FORMATS, buildStrictTextFormat } from "@/services/ai/providers/openai.provider";
+import { OpenAIProvider, PROVIDER_OUTPUT_FORMATS, buildStrictTextFormat, toOutboundJsonSchema } from "@/services/ai/providers/openai.provider";
 import { MockAIProvider } from "@/services/ai/mock-ai-provider";
 import { validateSourceExcerpts } from "@/services/ai/content-validation.service";
 import { buildLessonPrompt } from "@/services/ai/prompts/lesson.prompt";
@@ -185,6 +185,162 @@ describe("OpenAIProvider — strict JSON Schema output formats", () => {
 // ---------------------------------------------------------------------------
 // List prompts match the response structure
 // ---------------------------------------------------------------------------
+
+/** Every key used anywhere in a JSON value, with its count (keywords and property names alike). */
+function keyCounts(node: unknown, counts = new Map<string, number>()): Map<string, number> {
+  if (Array.isArray(node)) node.forEach((item) => keyCounts(item, counts));
+  else if (node && typeof node === "object") {
+    for (const [key, value] of Object.entries(node)) {
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+      keyCounts(value, counts);
+    }
+  }
+  return counts;
+}
+
+describe("outbound Structured Outputs schema (GPT-6 Luna compatibility: no minLength sent)", () => {
+  const sample = () => ({
+    type: "object",
+    additionalProperties: false,
+    required: ["title", "minLength", "items", "choice"],
+    properties: {
+      title: { type: "string", minLength: 1, pattern: "^[A-Z]", format: "date" },
+      // A PROPERTY named minLength is data, not the keyword: it must be kept.
+      minLength: { type: "integer", minimum: 0, maximum: 10 },
+      items: {
+        type: "array", minItems: 2, maxItems: 5,
+        items: {
+          type: "object", additionalProperties: false, required: ["label", "nested"],
+          properties: {
+            label: { type: "string", minLength: 3, enum: ["abc", "def"] },
+            nested: { type: "array", items: { type: "string", minLength: 1 } },
+          },
+        },
+      },
+      choice: { anyOf: [{ type: "string", minLength: 2 }, { type: "null" }] },
+    },
+    $defs: { reused: { type: "string", minLength: 4, const: "x" } },
+  });
+
+  it("removes minLength at every depth (objects, arrays, anyOf branches, $defs)", () => {
+    expect(JSON.stringify(toOutboundJsonSchema(sample()))).not.toMatch(/"minLength":\{?[0-9]/);
+    const out = toOutboundJsonSchema(sample()) as ReturnType<typeof sample>;
+    expect(out.properties.title).toEqual({ type: "string", pattern: "^[A-Z]", format: "date" });
+    expect(out.properties.items.items.properties.label).toEqual({ type: "string", enum: ["abc", "def"] });
+    expect(out.properties.items.items.properties.nested.items).toEqual({ type: "string" });
+    expect(out.properties.choice.anyOf).toEqual([{ type: "string" }, { type: "null" }]);
+    expect(out.$defs.reused).toEqual({ type: "string", const: "x" });
+  });
+
+  it("keeps every other keyword, and property names and data values that happen to be called minLength", () => {
+    const out = toOutboundJsonSchema(sample()) as ReturnType<typeof sample>;
+    expect(out.properties.minLength).toEqual({ type: "integer", minimum: 0, maximum: 10 });
+    expect(out.required).toEqual(["title", "minLength", "items", "choice"]);
+    expect(out.properties.items).toMatchObject({ type: "array", minItems: 2, maxItems: 5 });
+    expect(out.additionalProperties).toBe(false);
+    const before = keyCounts(sample());
+    const after = keyCounts(out);
+    // Exactly the five minLength keywords are gone; the property named minLength (and every other key) stays.
+    expect(before.get("minLength")).toBe(6);
+    expect(after.get("minLength")).toBe(1);
+    for (const [key, count] of before) if (key !== "minLength") expect([key, after.get(key)]).toEqual([key, count]);
+  });
+
+  it("never modifies its input (returns a deep copy)", () => {
+    const input = sample();
+    const snapshot = JSON.stringify(input);
+    const out = toOutboundJsonSchema(input) as ReturnType<typeof sample>;
+    expect(JSON.stringify(input)).toBe(snapshot);
+    expect(out).not.toBe(input);
+    expect(out.properties).not.toBe(input.properties);
+    expect(out.required).not.toBe(input.required);
+  });
+
+  it.each(Object.entries(PROVIDER_OUTPUT_FORMATS).filter(([key]) => key !== "riskInsight"))(
+    "%s: the transmitted schema has no minLength, keeps every other keyword and still satisfies strict mode",
+    (_key, format) => {
+      const built = buildStrictTextFormat(format).schema;
+      const snapshot = JSON.stringify(built);
+      const transmitted = toOutboundJsonSchema(built) as JsonSchemaNode;
+
+      expect(JSON.stringify(built)).toMatch(/"minLength"/); // the source schema keeps its non-empty-string checks
+      expect(JSON.stringify(transmitted)).not.toMatch(/"minLength"/);
+      expect(JSON.stringify(built)).toBe(snapshot); // not mutated
+      expect(strictModeViolations(transmitted)).toEqual([]);
+      expect(transmitted.type).toBe("object");
+      const before = keyCounts(built);
+      const after = keyCounts(transmitted);
+      for (const [key, count] of before) if (key !== "minLength") expect([key, after.get(key)]).toEqual([key, count]);
+    },
+  );
+
+  it("sends the transformed schema in the request body for every list generation (mocked SDK)", async () => {
+    const calls: Array<[keyof typeof PROVIDER_OUTPUT_FORMATS, string, () => Promise<unknown>]> = [
+      ["lessons", "lesson_list", () => new OpenAIProvider("sk-test", "gpt-test").generateLessons(metadata, analysis, POLICY_SOURCE_TEXT)],
+      ["quizQuestions", "quiz_question_list", () => new OpenAIProvider("sk-test", "gpt-test").generateQuiz(metadata, analysis, POLICY_SOURCE_TEXT)],
+      ["scenarios", "scenario_list", () => new OpenAIProvider("sk-test", "gpt-test").generateScenarios(metadata, analysis, POLICY_SOURCE_TEXT)],
+      ["flashcards", "flashcard_list", () => new OpenAIProvider("sk-test", "gpt-test").generateFlashcards(metadata, analysis, POLICY_SOURCE_TEXT)],
+      ["keyRules", "key_rule_list", () => new OpenAIProvider("sk-test", "gpt-test").generateKeyRules(metadata, analysis, POLICY_SOURCE_TEXT)],
+    ];
+    for (const [key, formatName, call] of calls) {
+      respondWith(VALID_OUTPUT_BY_FORMAT[formatName]);
+      await call();
+      const request = mockCreate.mock.calls.at(-1)![0];
+      expect(request.text.format.schema).toEqual(toOutboundJsonSchema(buildStrictTextFormat(PROVIDER_OUTPUT_FORMATS[key]).schema));
+      expect(JSON.stringify(request.text.format.schema)).not.toMatch(/"minLength"/);
+    }
+  });
+
+  /** Every path to a string value in `value` (object keys and array indexes). */
+  function stringPaths(value: unknown, path: Array<string | number> = []): Array<Array<string | number>> {
+    if (typeof value === "string") return [path];
+    if (Array.isArray(value)) return value.flatMap((item, index) => stringPaths(item, [...path, index]));
+    if (value && typeof value === "object") return Object.entries(value).flatMap(([key, child]) => stringPaths(child, [...path, key]));
+    return [];
+  }
+  const withEmptyString = (value: unknown, path: Array<string | number>): unknown => {
+    const copy = structuredClone(value) as Record<string | number, unknown>;
+    let node = copy as Record<string | number, unknown>;
+    for (const key of path.slice(0, -1)) node = node[key] as Record<string | number, unknown>;
+    node[path[path.length - 1]] = "";
+    return copy;
+  };
+
+  it.each(Object.entries(PROVIDER_OUTPUT_FORMATS).filter(([key]) => key !== "riskInsight"))(
+    "%s: the received schema still rejects an empty string in every string field of a valid response",
+    (_key, format) => {
+      const valid = VALID_OUTPUT_BY_FORMAT[format.name];
+      expect(format.received.safeParse(valid).success).toBe(true);
+      const paths = stringPaths(valid);
+      expect(paths.length).toBeGreaterThan(0);
+      const accepted = paths.filter((path) => format.received.safeParse(withEmptyString(valid, path)).success).map((path) => path.join("."));
+      expect(accepted).toEqual([]);
+    },
+  );
+
+  it("through the provider, a response with an empty string or too few items is rejected (schema_validation_failed)", async () => {
+    const valid = VALID_OUTPUT_BY_FORMAT.lesson_list as { lessons: Array<Record<string, unknown>> };
+    respondWith({ lessons: valid.lessons.slice(0, 1) });
+    const tooFew = await new OpenAIProvider("sk-test", "gpt-6-luna").generateLessons(metadata, analysis, POLICY_SOURCE_TEXT);
+    expect(tooFew).toMatchObject({ success: false, failureKind: "content", failureCode: "schema_validation_failed" });
+
+    respondWith({ lessons: valid.lessons.map((lesson, i) => (i === 0 ? { ...lesson, description: "" } : lesson)) });
+    const empty = await new OpenAIProvider("sk-test", "gpt-6-luna").generateLessons(metadata, analysis, POLICY_SOURCE_TEXT);
+    expect(empty).toMatchObject({ success: false, failureKind: "content", failureCode: "schema_validation_failed" });
+  });
+
+  it("received responses are still validated in full: empty strings and out-of-range item counts are rejected", () => {
+    const valid = VALID_OUTPUT_BY_FORMAT.lesson_list as { lessons: Array<Record<string, unknown>> };
+    expect(PROVIDER_OUTPUT_FORMATS.lessons.received.safeParse(valid).success).toBe(true);
+    const emptyTitle = { lessons: valid.lessons.map((lesson, i) => (i === 0 ? { ...lesson, title: "" } : lesson)) };
+    expect(PROVIDER_OUTPUT_FORMATS.lessons.received.safeParse(emptyTitle).success).toBe(false);
+    expect(PROVIDER_OUTPUT_FORMATS.lessons.received.safeParse({ lessons: valid.lessons.slice(0, 1) }).success).toBe(false);
+    const quiz = VALID_OUTPUT_BY_FORMAT.quiz_question_list as { quizQuestions: Array<Record<string, unknown>> };
+    const emptyQuestion = { quizQuestions: quiz.quizQuestions.map((q, i) => (i === 0 ? { ...q, question: "" } : q)) };
+    expect(PROVIDER_OUTPUT_FORMATS.quizQuestions.received.safeParse(emptyQuestion).success).toBe(false);
+    expect(PROVIDER_OUTPUT_FORMATS.summary.received.safeParse({ ...(VALID_OUTPUT_BY_FORMAT.policy_summary as object), shortSummary: "" }).success).toBe(false);
+  });
+});
 
 describe("list-generation prompts", () => {
   it.each<[string, (policyTitle: string, extractedText: string, documentId?: string) => ProviderPrompt]>([
@@ -385,7 +541,8 @@ describe("OpenAIProvider — invalid list responses", () => {
     const result = await provider().generateKeyRules(metadata, analysis, POLICY_SOURCE_TEXT);
     // A plain Error is not an SDK error, so it is not assumed to be transient.
     // Stage 2D.2: the request was attempted, so it is accounted as attempted without usage.
-    expect(result).toEqual({ success: false, data: [], errors: ["OpenAI API error: rate_limit_exceeded"], failureKind: "unknown", usage: { reported: false, model: expect.any(String) } });
+    // 2026-12-14: it also says which failure it was (fixed vocabulary only, never the message).
+    expect(result).toEqual({ success: false, data: [], errors: ["OpenAI API error: rate_limit_exceeded"], failureKind: "unknown", failureDiagnostics: { kind: "unknown", errorClass: "other" }, usage: { reported: false, model: expect.any(String) } });
   });
 
   it("rejects a quiz question with an out-of-contract difficulty", async () => {

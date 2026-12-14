@@ -24,21 +24,37 @@ export function buildItemCountRule(type: BoundedContentType) {
 }
 
 /**
+ * The topical example sentence of the list-prompt example line. It is not text from any supplied policy.
+ * Exported so the grounding citation diagnostics can recognise a citation that copied it; the grounding
+ * prompt no longer shows it (PROMPT_VERSION 1.9).
+ */
+export const LIST_PROMPT_EXAMPLE_EXCERPT =
+  "All employees must ensure that fire exits and emergency escape routes remain clear at all times.";
+
+/**
  * Evidence rules for every `sourceExcerpt` a prompt asks for. They state what the worker enforces
  * (validateSourceExcerpts: verbatim in the complete policy text, at least MIN_SOURCE_EXCERPT_WORDS
  * words, never the omission marker; key rules must also share their key words with the excerpt), so
  * a short, legitimate instruction is kept and cited with its surrounding sentence instead of being
  * dropped or padded. Shared by the list-generation prompts and the grounding prompt.
+ *
+ * PROMPT_VERSION 1.9: `includeExamples: false` omits the two topical example lines. The grounding prompt
+ * uses it and states its own labelled neutral example instead; the five list prompts keep the default,
+ * so their text is unchanged.
  */
-export function buildSourceExcerptRules() {
-  return [
+export function buildSourceExcerptRules({ includeExamples = true }: { includeExamples?: boolean } = {}) {
+  const rules = [
     `- The generated text of an item (rule, question, answer, title, description) may be short and concise. Do not drop a legitimate safety instruction because it is short, and do not invent, expand or change its meaning.`,
     `- sourceExcerpt must contain at least ${MIN_SOURCE_EXCERPT_WORDS} words. When the instruction itself is shorter, copy the complete original sentence, or the surrounding passage, that contains it.`,
     "- Never add unrelated text to reach the minimum length. The excerpt must contain the words that state the item, so that it actually supports the item.",
     "- Never paraphrase, fabricate or complete an excerpt from memory: if it is not in the policy text, it is not evidence.",
     `- Never cite an omission marker such as "${LEGACY_OMISSION_MARKER}".`,
     `- If no verbatim passage of at least ${MIN_SOURCE_EXCERPT_WORDS} words in the policy text supports an item, leave that item out.`,
-    "- Example (valid): item \"Keep fire exits clear.\" with sourceExcerpt \"All employees must ensure that fire exits and emergency escape routes remain clear at all times.\"",
+  ];
+  if (!includeExamples) return rules;
+  return [
+    ...rules,
+    `- Example (valid): item "Keep fire exits clear." with sourceExcerpt "${LIST_PROMPT_EXAMPLE_EXCERPT}"`,
     "- Example (invalid): the same item with an unrelated passage, e.g. one about employee attendance, or with a sentence that is not in the policy text.",
   ];
 }

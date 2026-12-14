@@ -82,6 +82,8 @@ export const validLessonListOutput = {
         "As soon as you notice one, tell your shift supervisor so it can be dealt with before you move on. " +
         "Electrical faults are a specialist job: leave the repair to a qualified electrician and keep others away from the area.",
       estimatedMinutes: 8,
+      workplaceExamples: ["A cleaner sees a damaged cable and tells the shift supervisor before carrying on."],
+      keyTakeaways: ["Tell your supervisor about hazards straight away.","Leave electrical repairs to a specialist."],
       learningObjectives: ["Recognise common fire hazards", "Know who to report a hazard to"],
       order: 1,
       sourceReferences: [ref("2. Hazard Reporting", EXCERPTS.hazardReporting)],
@@ -95,6 +97,8 @@ export const validLessonListOutput = {
         "The alarm means everyone leaves, whatever they are doing. Put down your work, head for the closest exit that is safe to use and take the stairs. " +
         "Once outside, go to your assembly point and stay there until your name has been checked off, so wardens know nobody is left inside.",
       estimatedMinutes: 10,
+      workplaceExamples: ["The alarm sounds during a stock count, so the team stops and takes the stairs."],
+      keyTakeaways: ["Leave at once by the closest safe exit.","Wait at the assembly point for the roll call."],
       learningObjectives: ["Follow the evacuation procedure"],
       order: 2,
       sourceReferences: [ref("4. Evacuation Procedure", EXCERPTS.alarm)],
@@ -110,6 +114,8 @@ export const validLessonListOutput = {
         "Deliveries, empty boxes and rubbish left in a corridor can trap people, so clear them as soon as you see them and tell your supervisor. " +
         "Fire doors slow the spread of smoke and flames, which is why they are kept shut and never held back with a wedge.",
       estimatedMinutes: 7,
+      workplaceExamples: ["A delivery is left in a corridor, so it is moved before the shift starts."],
+      keyTakeaways: ["Clear escape routes as soon as they are blocked.","Never hold a fire door open."],
       learningObjectives: ["Keep escape routes free of obstructions"],
       order: 3,
       sourceReferences: [ref("3. Emergency Exits", EXCERPTS.exitsClear)],
@@ -124,6 +130,8 @@ export const validLessonListOutput = {
         "Before any of this work begins, the site safety officer has to sign a permit for it. " +
         "When the job is finished, someone stays behind for a full hour to watch for anything that has started to burn.",
       estimatedMinutes: 9,
+      workplaceExamples: ["A contractor waits for the signed permit before welding a bracket."],
+      keyTakeaways: ["No permit, no hot work.","Someone watches the area for an hour afterwards."],
       learningObjectives: ["Know when hot work may start", "Understand the purpose of a fire watch"],
       order: 4,
       sourceReferences: [ref("5. Hot Work", EXCERPTS.hotWorkPermit)],
@@ -187,6 +195,7 @@ export const validScenarioListOutput = {
       options: ["Leave it for the night shift", "Get the corridor cleared and tell the supervisor", "Squeeze past it", "Prop the fire door open for more room"],
       correctResponse: "Get the corridor cleared and tell the supervisor",
       explanation: "An obstructed escape route could trap people in a fire, so it has to be cleared straight away.",
+      consequences: [{"option":"Leave it for the night shift","consequence":"People could be trapped if a fire starts first."},{"option":"Get the corridor cleared and tell the supervisor","consequence":"Everyone keeps a usable way out."},{"option":"Squeeze past it","consequence":"The route stays blocked for anyone leaving in a hurry."},{"option":"Prop the fire door open for more room","consequence":"Smoke could spread through the building."}],
       learningObjective: "Keep escape routes usable at all times.",
       sourceReference: ref("3. Emergency Exits", EXCERPTS.exitsClear),
       xpReward: 150,
@@ -200,6 +209,7 @@ export const validScenarioListOutput = {
       options: ["Let them start and get the paperwork later", "Wait until the permit has been signed", "Start but keep an extinguisher nearby", "Ask a colleague to approve it"],
       correctResponse: "Wait until the permit has been signed",
       explanation: "Without the safety officer's signature, no hot work is authorised, however small the job.",
+      consequences: [{"option":"Let them start and get the paperwork later","consequence":"Sparks could start a fire that nobody is prepared for."},{"option":"Wait until the permit has been signed","consequence":"The work starts with the right checks in place."},{"option":"Start but keep an extinguisher nearby","consequence":"The checks behind the permit have still been missed."},{"option":"Ask a colleague to approve it","consequence":"The work is still not authorised."}],
       learningObjective: "Never start hot work without a signed permit.",
       sourceReference: ref("5. Hot Work", EXCERPTS.hotWorkPermit),
       xpReward: 150,
@@ -212,6 +222,7 @@ export const validScenarioListOutput = {
       options: ["Finish the count first", "Take the lift down quickly", "Leave by the stairs and go to the assembly point", "Wait to see if it is a drill"],
       correctResponse: "Leave by the stairs and go to the assembly point",
       explanation: "Lifts are not used during an evacuation, and everyone must be accounted for at the assembly point.",
+      consequences: [{"option":"Finish the count first","consequence":"You could lose the time you need to get out."},{"option":"Take the lift down quickly","consequence":"You could be stuck in the lift."},{"option":"Leave by the stairs and go to the assembly point","consequence":"You get out and can be accounted for."},{"option":"Wait to see if it is a drill","consequence":"A real emergency could reach you first."}],
       learningObjective: "Evacuate correctly whenever the alarm sounds.",
       sourceReference: ref("4. Evacuation Procedure", EXCERPTS.lifts),
       xpReward: 150,
@@ -309,6 +320,22 @@ export const validGroundingOutput = {
   issues: [],
   sourceReferences: [ref("1. Purpose and Scope", EXCERPTS.scope)],
 };
+
+/**
+ * PROMPT_VERSION 1.7: every grounding issue the provider returns carries a location. A neutral one for
+ * tests that do not test locations: the package as a whole (no item id, no field).
+ */
+export const PACKAGE_GROUNDING_LOCATION = { section: "package", itemId: null, field: null } as const;
+
+/** A grounding issue as the provider returns it (1.7), located at `location` (default: the whole package). */
+export function groundingIssue(
+  severity: "warning" | "error",
+  category: string,
+  message = "An issue the model reported.",
+  location: Record<string, unknown> = PACKAGE_GROUNDING_LOCATION,
+) {
+  return { message, severity, category, location };
+}
 
 export const validRiskInsightOutput = {
   narrative: "The employee has completed 20% of the campaign with 3 days remaining and 2 missed missions.",

@@ -2,12 +2,50 @@ import { randomUUID } from "node:crypto";
 import { supabaseAdmin } from "@/lib/supabase/admin";
 import { reportServerError } from "@/lib/security/sentry-server";
 import { assertAIProviderConfiguration, getAIProvider } from "@/services/ai/ai-provider-factory";
+import { AiGenerationDisabledError, assertAiGenerationEnabled, isAiGenerationEnabled } from "@/services/ai/ai-generation-switch";
+import { readAiGenerationQuotaConfig } from "@/services/ai/ai-generation-limits";
 import {
+  GROUNDING_CONFIDENCE_THRESHOLD,
+  findKeyRuleRelevanceFailures,
+  findSourceExcerptFailures,
+  sourceExcerptMessages,
   validateGeneratedContent,
   validateKeyRuleEvidenceRelevance,
-  validateSourceExcerpts,
+  type SourceExcerptFailureReason,
 } from "@/services/ai/content-validation.service";
-import { aiGeneratedPayloadSchema, PROMPT_VERSION } from "@/services/ai/ai-schemas";
+import { aiGeneratedPayloadSchema, PROMPT_VERSION, type ContentGroundingResult } from "@/services/ai/ai-schemas";
+import { composeLessonContent, composeScenarioExplanation, findGeneratedPackageIssues, serverItemId } from "@/services/ai/generated-package-rules";
+import { evaluateGroundingDecision, groundingDecisionSummary, type GroundingDecision } from "@/services/ai/grounding-decision";
+import {
+  groundingIssueDiagnostics,
+  groundingIssueLocations,
+  sanitizeGroundingIssueDiagnostics,
+  sanitizeGroundingIssueLocations,
+  type GroundingIssueDiagnostics,
+  type GroundingIssueLocationDiagnostics,
+  type GroundingLocationPackage,
+} from "@/services/ai/grounding-diagnostics";
+import {
+  countOnlyDiagnostics,
+  itemDiagnostics,
+  sanitizeValidationDiagnostics,
+  schemaDiagnostics,
+  type DiagnosticSection,
+  type ValidationCheckCode,
+  type ValidationDiagnostics,
+} from "@/services/ai/validation-diagnostics";
+import { sanitizeProviderOutputDiagnostics, type ProviderOutputDiagnostics } from "@/services/ai/provider-output-diagnostics";
+import { sanitizeProviderFailureDiagnostics, type ProviderFailureDiagnostics } from "@/services/ai/provider-failure-diagnostics";
+import {
+  buildGroundingCitationDiagnostics,
+  sanitizeGroundingCitationDiagnostics,
+  type GroundingCitationDiagnostics,
+} from "@/services/ai/grounding-citation-diagnostics";
+import {
+  buildItemCitationDiagnostics,
+  sanitizeItemCitationDiagnostics,
+  type ItemCitationDiagnostics,
+} from "@/services/ai/item-citation-diagnostics";
 import { costColumnsFor, recordAiUsage, type AiUsageRecord } from "@/services/ai/ai-usage.service";
 import { isRetryableProviderFailure } from "@/services/ai/ai-provider-errors";
 import {
@@ -27,7 +65,7 @@ import {
 } from "@/services/ai/generated-content-provenance";
 import type { AiProviderFailureKind, AiProviderOutputFailureCode, AiProviderResponse, AiProviderUsage } from "@/types/ai-content";
 
-// gpt-4.1-mini supports 128k tokens; 80,000 chars (≈20k tokens) is a conservative budget.
+// 80,000 chars (≈20k tokens) is a conservative budget, far inside the target model's (gpt-6-luna) context window.
 // Source text is never shortened to fit: a document whose complete extracted text is longer
 // than this is not eligible for AI generation (H1 Gate 1). Larger-document support is planned.
 export const SOURCE_TEXT_CHAR_BUDGET = 80_000;
@@ -181,16 +219,57 @@ export class AiJobDeadlineExceededError extends NonRetryableAiJobError {
  * properties of the output, so a full paid re-run is not scheduled.
  */
 export class AiContentValidationError extends NonRetryableAiJobError {
-  /** Stage 2C: the provider's fixed reason code for an unusable response, when there is one. */
-  constructor(message: string, readonly failureCode?: AiProviderOutputFailureCode) {
+  /**
+   * Stage 2C: the provider's fixed reason code for an unusable response, when there is one.
+   * Stage R9.5: the structured grounding decision, when the grounding gate blocked the content.
+   * CP6 diagnostics: for a post-grounding validation failure, the check's stable code, the bounded
+   * diagnostics (codes, sections, indices and schema paths only) and the gate's eligible decision.
+   * PROMPT_VERSION 1.6: the grounding issue counts per category and severity, whenever the grounding
+   * result was evaluated (blocked or eligible). Counts only, never issue text.
+   * Invalid-JSON investigation (2026-12-11): for an unusable provider response, its structural
+   * diagnostics (counts, codes and booleans only; see provider-output-diagnostics.ts).
+   * PROMPT_VERSION 1.7: where the grounding issues are (server-resolved section, item index and field;
+   * codes and bounded integers only), whenever the grounding result was evaluated.
+   * PROMPT_VERSION 1.9: for grounding_reference_invalid, why each rejected citation most likely failed
+   * (booleans and bounded integers only; see grounding-citation-diagnostics.ts). Never read by any check.
+   * PROMPT_VERSION 1.10: for source_excerpt_invalid, a description of each rejected item citation
+   * (section, index, codes, booleans and bounded integers only; see item-citation-diagnostics.ts).
+   */
+  constructor(
+    message: string,
+    readonly failureCode?: AiProviderOutputFailureCode | ValidationCheckCode,
+    readonly groundingDecision?: GroundingDecision,
+    readonly diagnostics?: ValidationDiagnostics,
+    readonly groundingIssues?: GroundingIssueDiagnostics,
+    readonly outputDiagnostics?: ProviderOutputDiagnostics,
+    readonly groundingIssueLocations?: GroundingIssueLocationDiagnostics,
+    readonly groundingCitationDiagnostics?: GroundingCitationDiagnostics,
+    readonly itemCitationDiagnostics?: ItemCitationDiagnostics,
+  ) {
     super(message);
     this.name = "AiContentValidationError";
   }
 }
 
+const GROUNDING_NOT_VERIFIED_MESSAGE = "Content grounding validation failed. Generated content could not be verified against the source policy.";
+const GROUNDING_ERROR_ISSUES_MESSAGE = "Content grounding reported error-severity issues. Generated content cannot proceed to review.";
+const GROUNDING_NO_REFERENCES_MESSAGE = "Content grounding returned no source references.";
+
+/**
+ * The fixed failure message for a blocked grounding decision. The two pre-R9.5 messages are kept
+ * for the conditions they always described; a decision with several reasons uses the first applicable.
+ */
+function groundingBlockedMessage(decision: GroundingDecision): string {
+  const has = (reason: GroundingDecision["reasons"][number]) => decision.reasons.includes(reason);
+  if (has("NOT_GROUNDED") || has("CONFIDENCE_BELOW_THRESHOLD") || has("INVALID_GROUNDING_RESULT")) return GROUNDING_NOT_VERIFIED_MESSAGE;
+  if (has("ERROR_ISSUES_PRESENT")) return GROUNDING_ERROR_ISSUES_MESSAGE;
+  return GROUNDING_NO_REFERENCES_MESSAGE;
+}
+
 /** The provider refused the request (bad request, auth, permissions, exhausted quota, ...). */
 export class AiProviderRejectedError extends NonRetryableAiJobError {
-  constructor(message: string) {
+  /** 2026-12-14: which rejection it was (fixed vocabulary only), for the audit; see provider-failure-diagnostics.ts. */
+  constructor(message: string, readonly providerFailure?: ProviderFailureDiagnostics) {
     super(message);
     this.name = "AiProviderRejectedError";
   }
@@ -198,20 +277,91 @@ export class AiProviderRejectedError extends NonRetryableAiJobError {
 
 /** A provider step failed for a transient reason (network, timeout, rate limit, 5xx). Retryable. */
 export class AiProviderTransientError extends Error {
-  constructor(message: string) {
+  /** 2026-12-14: which failure it was (fixed vocabulary only), for the audit when attempts run out. */
+  constructor(message: string, readonly providerFailure?: ProviderFailureDiagnostics) {
     super(message);
     this.name = "AiProviderTransientError";
   }
 }
 
+/**
+ * PROMPT_VERSION 1.7: the grounding issue locations for the audit, or undefined if they cannot be
+ * built. Diagnostics only: a failure here must never change the grounding decision or fail the job,
+ * so any error is contained and the diagnostic is simply left out.
+ */
+function buildGroundingIssueLocations(
+  grounding: { issues: unknown; sourceReferences: unknown },
+  payload: GroundingLocationPackage,
+  sourceText: string,
+  trustedDocumentId: string,
+): GroundingIssueLocationDiagnostics | undefined {
+  try {
+    return groundingIssueLocations({ issues: grounding.issues, sourceReferences: grounding.sourceReferences, payload, sourceText, trustedDocumentId });
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * PROMPT_VERSION 1.10: a description of each rejected item citation, or undefined if it cannot be built.
+ * Called only after the excerpt check has already rejected the citations; any error is contained so the
+ * diagnostic can never change the rejection, its code or its message.
+ */
+function buildItemCitationFailureDiagnostics(
+  items: readonly { section: string; index: number; excerpt: string | undefined }[],
+  failures: readonly { index: number; reason: SourceExcerptFailureReason }[],
+  sourceText: string,
+): ItemCitationDiagnostics | undefined {
+  try {
+    return buildItemCitationDiagnostics({ items, failures, sourceText }) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * PROMPT_VERSION 1.9: why each rejected grounding citation most likely failed, or undefined if it cannot
+ * be built. Called only after the exact-quote check has already rejected the citations; any error is
+ * contained so the diagnostic can never change the rejection, its code or its message.
+ */
+function buildGroundingCitationFailureDiagnostics(
+  excerpts: readonly (string | undefined)[],
+  failures: readonly { index: number; reason: SourceExcerptFailureReason }[],
+  sourceText: string,
+  generatedContent: unknown,
+): GroundingCitationDiagnostics | undefined {
+  try {
+    return buildGroundingCitationDiagnostics({ excerpts, failures, sourceText, generatedContent }) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * PROMPT_VERSION 1.7: a grounding issue without its model-supplied `location`, for the persisted
+ * package. Every other field (message, severity, category, ...) is kept unchanged and in order.
+ */
+function withoutModelLocation<T extends { location?: unknown }>(issue: T): Omit<T, "location"> {
+  const copy: Partial<T> = { ...issue };
+  delete copy.location;
+  return copy as Omit<T, "location">;
+}
+
 /** Maps a failed provider step to the job error that decides whether the job is retried. */
-function providerStepError(step: string, kind: AiProviderFailureKind | undefined, failureCode?: AiProviderOutputFailureCode): Error {
+function providerStepError(
+  step: string,
+  kind: AiProviderFailureKind | undefined,
+  failureCode?: AiProviderOutputFailureCode,
+  outputDiagnostics?: ProviderOutputDiagnostics,
+  failureDiagnostics?: ProviderFailureDiagnostics,
+): Error {
   const message = `AI provider step "${step}" failed (${kind ?? "unclassified"}).`;
   // Providers that do not classify failures keep the legacy retryable behaviour.
-  if (kind === undefined || isRetryableProviderFailure(kind)) return new AiProviderTransientError(message);
+  if (kind === undefined || isRetryableProviderFailure(kind)) return new AiProviderTransientError(message, failureDiagnostics);
   if (kind === "deadline") return new AiJobDeadlineExceededError();
-  if (kind === "content") return new AiContentValidationError(message, failureCode);
-  return new AiProviderRejectedError(message);
+  // Retry behaviour is unchanged: an unusable response is still a non-retryable content failure.
+  if (kind === "content") return new AiContentValidationError(message, failureCode, undefined, undefined, undefined, outputDiagnostics);
+  return new AiProviderRejectedError(message, failureDiagnostics);
 }
 
 // ---------------------------------------------------------------------------
@@ -247,10 +397,20 @@ type UsageTally = {
   /** Stage 2D.2: null as soon as one reported response omits a valid cache-write count. */
   cacheWriteTokens: number | null;
   model: string | null;
+  /**
+   * Phase 8 Stage S2.2B: provider steps that sent, or may have sent, at least one HTTP request in
+   * this attempt. Kept apart from providerCalls (usage accounting), which can miss a send: a request
+   * whose SDK retry was refused by the kill switch returns no usage at all. Counted conservatively:
+   * every step whose provider call failed or threw (a failure can follow a send whose response or
+   * retry was lost), and every successful step that returned usage (only a response from the
+   * provider carries usage; local steps such as learning objectives, and the mock provider, return
+   * none). Zero means no request can have left the process in this attempt.
+   */
+  requestsPossiblySent: number;
 };
 
 function createUsageTally(): UsageTally {
-  return { providerCalls: 0, reportedCalls: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, cachedInputTokens: 0, cacheWriteTokens: 0, model: null };
+  return { providerCalls: 0, reportedCalls: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, cachedInputTokens: 0, cacheWriteTokens: 0, model: null, requestsPossiblySent: 0 };
 }
 
 function tallyUsage(tally: UsageTally, usage: AiProviderUsage | undefined) {
@@ -272,6 +432,8 @@ function usageSourceOf(tally: UsageTally): AiUsageSource {
 }
 
 export type AiJobOutcome =
+  /** Phase 8 Stage S1: interrupted by the kill switch and returned to the queue without using an attempt. */
+  | "paused"
   | "completed"
   | "already_completed"
   | "retry_scheduled"
@@ -280,7 +442,7 @@ export type AiJobOutcome =
   | "error";
 
 // Recorded in the employee-readable audit log instead of the raw error message.
-type AiJobFailureStage = "setup" | "analysis" | "generation" | "validation" | "persistence";
+type AiJobFailureStage = "setup" | "analysis" | "generation" | "grounding" | "validation" | "persistence";
 
 type ClaimedJob = {
   id: string;
@@ -551,6 +713,22 @@ export class AiJobEnqueueRejectedError extends Error {
   }
 }
 
+/**
+ * Stage R10.3-2C.5.1: the document already has an APPROVED or PUBLISHED package, so no generation job
+ * may be created or released for it (enforced atomically by admit_ai_generation_job, migration 041).
+ */
+export class AiJobApprovedPackageError extends Error {
+  readonly code = "APPROVED_PACKAGE_EXISTS";
+  constructor() {
+    super("An approved or published package already exists for this policy document.");
+    this.name = "AiJobApprovedPackageError";
+  }
+}
+
+/** The fixed, content-free message for AiJobApprovedPackageError. */
+export const APPROVED_PACKAGE_EXISTS_MESSAGE =
+  "Training content cannot be generated for this document because an approved or published package already exists for it.";
+
 /** A campaign is usable when it belongs to the company and, if it is tied to a policy, to this policy. */
 function campaignMatches(campaign: { company_id: string; policy_id: string | null } | null, companyId: string, policyId: string) {
   return Boolean(campaign)
@@ -558,60 +736,52 @@ function campaignMatches(campaign: { company_id: string; policy_id: string | nul
     && (campaign!.policy_id === null || campaign!.policy_id === policyId);
 }
 
-async function findActiveJob(input: { companyId: string; policyId: string; policyDocumentId: string }) {
-  const { data, error } = await supabaseAdmin
-    .from("ai_generation_jobs")
-    .select("id, status, created_at, generation_requested_at, source_text_sha256, source_extraction_version")
-    .eq("company_id", input.companyId)
-    .eq("policy_id", input.policyId)
-    .eq("policy_document_id", input.policyDocumentId)
-    .in("status", ACTIVE_JOB_STATUSES)
-    .order("created_at", { ascending: false })
-    .limit(1)
-    .maybeSingle<{
-      id: string;
-      status: AiJobStatus;
-      generation_requested_at: string | null;
-      source_text_sha256: string | null;
-      source_extraction_version: number | null;
-    }>();
-
-  if (error) {
-    throw new Error(`Failed to check for an existing AI generation job: ${error.message}`);
-  }
-
-  return data ?? null;
-}
+/** The database codes admit_ai_generation_job raises (migration 041, SQLSTATE P0001). */
+const ADMISSION_SOURCE_CODES: readonly AiJobSourcePinCode[] = ["source_pin_missing", "source_pin_mismatch", "source_not_ready"];
 
 /**
- * Marks a held QUEUED job (e.g. one created by a document upload) as explicitly
- * requested, so the worker may process it. Idempotent under concurrent requests.
+ * Stage R10.3-2C.5.1: the admission, in one database transaction (admit_ai_generation_job, migration
+ * 041): serialised with package approval on the source document row, it refuses a document with an
+ * APPROVED or PUBLISHED package, otherwise reuses (and on a request releases) the active job, or
+ * inserts a new pinned job. Returns whether it created or released a job, for the audit trail.
  */
-async function requestHeldJob(jobId: string, input: { companyId: string; createdBy: string; policyId: string; policyDocumentId: string }) {
-  const { data, error } = await supabaseAdmin
-    .from("ai_generation_jobs")
-    .update({
-      generation_requested_at: new Date().toISOString(),
-      last_message: "Queued for generation.",
-      updated_at: new Date().toISOString(),
-    })
-    .eq("id", jobId)
-    .eq("status", "QUEUED")
-    .is("generation_requested_at", null)
-    .select("id")
-    .maybeSingle<{ id: string }>();
+async function admitGenerationJob(input: {
+  companyId: string;
+  policyId: string;
+  policyDocumentId: string;
+  createdBy: string;
+  campaignId?: string;
+  requestGeneration: boolean;
+  sourcePin: { textSha256: string; extractionVersion: number };
+}): Promise<{ jobId: string; status: AiJobStatus; created: boolean; released: boolean }> {
+  const { data, error } = await supabaseAdmin.rpc("admit_ai_generation_job", {
+    p_actor_id: input.createdBy,
+    p_company_id: input.companyId,
+    p_policy_id: input.policyId,
+    p_policy_document_id: input.policyDocumentId,
+    p_campaign_id: input.campaignId ?? null,
+    p_request_generation: input.requestGeneration,
+    p_source_text_sha256: input.sourcePin.textSha256,
+    p_source_extraction_version: input.sourcePin.extractionVersion,
+  });
 
   if (error) {
-    throw new Error(`Failed to request AI generation: ${error.message}`);
+    const code = String(error.message ?? "");
+    if (code === "approved_package_exists") throw new AiJobApprovedPackageError();
+    if ((ADMISSION_SOURCE_CODES as readonly string[]).includes(code)) throw new AiJobSourcePinError(code as AiJobSourcePinCode);
+    if (code === "not_found" || code === "forbidden") {
+      throw new AiJobEnqueueRejectedError("The policy document, policy, campaign or requester is not usable for this company.");
+    }
+    throw new Error(`Failed to create AI generation job: ${error.message}`);
   }
 
-  // No row: another request released it first, or the job moved on; either way it is no longer held.
-  if (data) {
-    await logAuditOrReport(input.companyId, input.createdBy, "AI Generation Requested", jobId, {
-      policyId: input.policyId,
-      policyDocumentId: input.policyDocumentId,
-    });
+  const result = (data && typeof data === "object" ? data : {}) as Record<string, unknown>;
+  const { jobId, status, created, released } = result;
+  if (typeof jobId !== "string" || jobId.length === 0 || typeof status !== "string" || !ACTIVE_JOB_STATUSES.includes(status)
+    || typeof created !== "boolean" || typeof released !== "boolean") {
+    throw new Error("Failed to create AI generation job: the admission returned an unexpected result.");
   }
+  return { jobId, status: status as AiJobStatus, created, released };
 }
 
 /**
@@ -662,6 +832,12 @@ export async function createAiGenerationJob(input: {
   campaignId?: string;
   requestGeneration: boolean;
 }) {
+  // Phase 8 Stage S1: a generation request may not create or release a job while AI generation is
+  // disabled. Held jobs (requestGeneration: false: upload and extraction retry) are unaffected.
+  if (input.requestGeneration) {
+    assertAiGenerationEnabled();
+  }
+
   if (input.campaignId) {
     const { data: campaign, error: campaignError } = await supabaseAdmin
       .from("campaigns")
@@ -679,63 +855,27 @@ export async function createAiGenerationJob(input: {
     }
   }
 
+  // The application's own readiness gate (2E.2/2E.3); the admission checks the pin again under lock.
   const sourcePin = await deriveSourcePin(input);
 
-  // The unique index makes the database the arbiter between concurrent requests:
-  // a losing insert gets 23505, and the loop returns the winner's job instead.
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    // An active job (including one whose content is still under review) is returned with
-    // its real status; a new generation is possible only once its review completes (016).
-    const existingJob = await findActiveJob(input);
-    if (existingJob) {
-      // Only a job pinned to the document's current source may be reused (or released). Its pin is
-      // never changed (migration 034 forbids it) and no job is created beside it.
-      if (!hasSourcePin(existingJob)) {
-        throw new AiJobSourcePinError("source_pin_missing");
-      }
-      if (existingJob.source_text_sha256 !== sourcePin.textSha256 || existingJob.source_extraction_version !== sourcePin.extractionVersion) {
-        throw new AiJobSourcePinError("source_pin_mismatch");
-      }
-      if (input.requestGeneration && existingJob.status === "QUEUED" && !existingJob.generation_requested_at) {
-        await requestHeldJob(existingJob.id, input);
-      }
-      return { jobId: existingJob.id, status: existingJob.status };
-    }
+  // Stage R10.3-2C.5.1: one atomic admission (migration 041) replaces the separate lookup, release
+  // and insert, so a package approval can no longer commit between the check and the insert.
+  const admission = await admitGenerationJob({ ...input, sourcePin });
 
-    const jobId = randomUUID();
-    const { error } = await supabaseAdmin.from("ai_generation_jobs").insert({
-      id: jobId,
-      company_id: input.companyId,
-      policy_id: input.policyId,
-      policy_document_id: input.policyDocumentId,
-      campaign_id: input.campaignId ?? null,
-      created_by: input.createdBy,
-      status: "QUEUED",
-      generation_requested_at: input.requestGeneration ? new Date().toISOString() : null,
-      last_message: input.requestGeneration ? "Queued for generation." : "Awaiting a generation request.",
-      source_text_sha256: sourcePin.textSha256,
-      source_extraction_version: sourcePin.extractionVersion,
-    });
-
-    if (error?.code === "23505") {
-      continue;
-    }
-
-    if (error) {
-      throw new Error(`Failed to create AI generation job: ${error.message}`);
-    }
-
-    // The job row is already durable; an audit failure is reported rather than failing the enqueue.
-    await logAuditOrReport(input.companyId, input.createdBy, "AI Generation Started", jobId, {
+  // The job row is already durable; an audit failure is reported rather than failing the enqueue.
+  if (admission.created) {
+    await logAuditOrReport(input.companyId, input.createdBy, "AI Generation Started", admission.jobId, {
       policyId: input.policyId,
       policyDocumentId: input.policyDocumentId,
     });
-
-    return { jobId, status: "QUEUED" as AiJobStatus };
+  } else if (admission.released) {
+    await logAuditOrReport(input.companyId, input.createdBy, "AI Generation Requested", admission.jobId, {
+      policyId: input.policyId,
+      policyDocumentId: input.policyDocumentId,
+    });
   }
 
-  // Only reachable if the conflicting job left the active set between our insert and re-check twice.
-  throw new Error("Failed to create AI generation job: a concurrent job for this document kept conflicting.");
+  return { jobId: admission.jobId, status: admission.status };
 }
 
 async function generateContentPackage(input: {
@@ -752,6 +892,8 @@ async function generateContentPackage(input: {
   /** Accumulates the usage of every provider request in this attempt. */
   tally: UsageTally;
   setFailureStage: (stage: AiJobFailureStage) => void;
+  /** Stage R9.5: receives the grounding decision of content that passed the gate (for the completion audit). */
+  recordGroundingDecision?: (decision: GroundingDecision, issues: GroundingIssueDiagnostics, locations?: GroundingIssueLocationDiagnostics) => void;
 }) {
   const { provider, sourceText, checkDeadline, ensureCallBudget, tally, setFailureStage } = input;
 
@@ -761,12 +903,31 @@ async function generateContentPackage(input: {
    * failure so no further paid calls are made for an attempt that cannot succeed.
    */
   const step = async <T>(name: string, call: () => Promise<AiProviderResponse<T>>) => {
+    // Phase 8 Stage S1: no provider call starts while AI generation is disabled (the switch may
+    // change while a job runs).
+    assertAiGenerationEnabled();
     ensureCallBudget();
-    const response = await call();
+    let response: AiProviderResponse<T>;
+    try {
+      response = await call();
+    } catch (error) {
+      // Providers report failures as responses; if one throws anyway, a request may have been sent.
+      tally.requestsPossiblySent += 1;
+      throw error;
+    }
+    // Phase 8 Stage S2.2B: decides whether a kill-switch pause may return this attempt (see UsageTally).
+    if (!response.success || response.usage !== undefined) {
+      tally.requestsPossiblySent += 1;
+    }
     tallyUsage(tally, response.usage);
+    // A step that failed because the switch went off meanwhile (its send refused by the guarded
+    // fetch) is a pause, not a provider failure: it must not use an attempt.
+    if (!response.success && !isAiGenerationEnabled()) {
+      throw new AiGenerationDisabledError();
+    }
     checkDeadline();
     if (!response.success) {
-      throw providerStepError(name, response.failureKind, response.failureCode);
+      throw providerStepError(name, response.failureKind, response.failureCode, response.outputDiagnostics, response.failureDiagnostics);
     }
     return response;
   };
@@ -805,8 +966,9 @@ async function generateContentPackage(input: {
         topics: analysisResponse.data.topics,
         learningObjectives: objectivesResponse.data,
         keyRules: keyRulesResponse.data.map((item) => item.rule),
-        riskAreas: analysisResponse.data.potentialSafetySensitiveStatements,
-        importantWarnings: summaryResponse.data.warnings,
+        // Hazards and warnings are kept apart; the analysis' own warnings join the summary's.
+        riskAreas: analysisResponse.data.hazards ?? [],
+        importantWarnings: [...new Set([...analysisResponse.data.potentialSafetySensitiveStatements, ...summaryResponse.data.warnings])],
         sections: analysisResponse.data.majorSections,
         ambiguities: analysisResponse.data.potentialAmbiguities,
       },
@@ -821,11 +983,14 @@ async function generateContentPackage(input: {
       // values are passed through as empty strings so schema validation fails the
       // job; they are never back-filled from generated text, which would make the
       // excerpt check below compare the model's output with itself.
-      lessons: lessonsResponse.data.map((lesson) => ({
-        id: lesson.id,
+      // Phase 8 Task 2: every item id is assigned here by position; the model's ids are never used.
+      lessons: lessonsResponse.data.map((lesson, index) => ({
+        id: serverItemId("lessons", index),
         title: lesson.title,
         description: lesson.description,
-        content: lesson.content ?? "",
+        content: composeLessonContent(lesson.content ?? "", lesson.workplaceExamples ?? [], lesson.keyTakeaways ?? [], lesson.objectives ?? []),
+        workplaceExamples: lesson.workplaceExamples ?? [],
+        keyTakeaways: lesson.keyTakeaways ?? [],
         estimatedMinutes: lesson.estimatedMinutes,
         learningObjectives: lesson.objectives,
         order: lesson.order,
@@ -838,8 +1003,8 @@ async function generateContentPackage(input: {
         }],
         status: "AI_GENERATED",
       })),
-      quizQuestions: quizResponse.data.map((item) => ({
-        id: item.id,
+      quizQuestions: quizResponse.data.map((item, index) => ({
+        id: serverItemId("quizQuestions", index),
         question: item.question,
         options: item.options,
         correctAnswer: item.correctAnswer,
@@ -855,13 +1020,14 @@ async function generateContentPackage(input: {
         },
         status: "AI_GENERATED",
       })),
-      scenarios: scenariosResponse.data.map((item) => ({
-        id: item.id,
+      scenarios: scenariosResponse.data.map((item, index) => ({
+        id: serverItemId("scenarios", index),
         title: item.title,
         situation: item.situation,
         options: item.options,
         correctResponse: item.correctResponse,
-        explanation: item.explanation,
+        explanation: composeScenarioExplanation(item.explanation, item.consequences ?? []),
+        consequences: item.consequences ?? [],
         learningObjective: item.learningObjective,
         sourceReference: {
           sourceDocumentId: input.policyDocumentId,
@@ -873,8 +1039,8 @@ async function generateContentPackage(input: {
         xpReward: item.xpReward,
         status: "AI_GENERATED",
       })),
-      flashcards: flashcardsResponse.data.map((item) => ({
-        id: item.id,
+      flashcards: flashcardsResponse.data.map((item, index) => ({
+        id: serverItemId("flashcards", index),
         front: item.front,
         back: item.back,
         category: item.category,
@@ -888,8 +1054,8 @@ async function generateContentPackage(input: {
         },
         status: "AI_GENERATED",
       })),
-      keyRules: keyRulesResponse.data.map((item) => ({
-        id: item.id,
+      keyRules: keyRulesResponse.data.map((item, index) => ({
+        id: serverItemId("keyRules", index),
         rule: item.rule,
         category: item.category,
         sourceReference: {
@@ -907,7 +1073,8 @@ async function generateContentPackage(input: {
       grounding: {
         grounded: false as boolean,
         confidence: 0,
-        issues: analysisResponse.data.potentialAmbiguities.map((message) => ({ message, severity: "warning" as const })),
+        // Typed as the grounding result's own issues, so the real result's severities are kept as they are.
+        issues: analysisResponse.data.potentialAmbiguities.map((message): ContentGroundingResult["issues"][number] => ({ message, severity: "warning" })),
         sourceReferences: [] as Array<{
           sourceDocumentId: string;
           sourceSection: string;
@@ -920,25 +1087,45 @@ async function generateContentPackage(input: {
 
     // A failed grounding call is classified like any other provider step (a
     // transient outage is retried); a completed check that rejects the content is not.
+    // CP6 remediation (D1): failures from here until validation starts are reported as "grounding"
+    // (diagnostic label only; the job status and the retry decision are unchanged).
+    setFailureStage("grounding");
     const groundingResponse = await step("grounding", () => provider.validateContentGrounding(metadata, sourceText, generatedPayload));
 
     // Enforce grounding quality before proceeding — content that cannot be grounded must not be published.
+    // Stage R9.5: one structured decision (verdict, shared confidence threshold, every issue's severity,
+    // reference presence). Any reason blocks, before anything is persisted; the job fails without retry.
+    // The grounding result must cite the source: there is no fallback reference. Each citation is
+    // verified against the complete source text in the validation stage below, after the generated
+    // items' own excerpts and before persistence.
     const groundingData = groundingResponse.data;
-    if (!groundingData.grounded || groundingData.confidence < 0.70) {
-      throw new AiContentValidationError("Content grounding validation failed. Generated content could not be verified against the source policy.");
+    const groundingDecision = evaluateGroundingDecision(groundingData, {
+      threshold: GROUNDING_CONFIDENCE_THRESHOLD,
+      trustedDocumentId: input.policyDocumentId,
+    });
+    // PROMPT_VERSION 1.6 diagnostics: issue counts per allowlisted category and severity (never the
+    // messages). Recorded with the decision; the gate above neither reads nor depends on them.
+    const groundingIssues = groundingIssueDiagnostics(groundingData.issues);
+    // PROMPT_VERSION 1.7 diagnostics: where the issues are, resolved against the server's own item ids
+    // (codes and indices only). Built after the decision and never read by it; a failure here only
+    // leaves the diagnostic out, it can never change the decision or fail the job.
+    const groundingLocations = buildGroundingIssueLocations(groundingData, generatedPayload, sourceText, input.policyDocumentId);
+    if (groundingDecision.outcome !== "eligible") {
+      throw new AiContentValidationError(groundingBlockedMessage(groundingDecision), undefined, groundingDecision, undefined, groundingIssues, undefined, groundingLocations);
     }
-
-    // The grounding result must cite the source. There is no fallback reference: a grounding result
-    // without citations fails. Each citation is verified against the complete source text in the
-    // validation stage below, after the generated items' own excerpts and before persistence.
-    if (groundingData.sourceReferences.length === 0) {
-      throw new AiContentValidationError("Content grounding returned no source references.");
-    }
+    input.recordGroundingDecision?.(groundingDecision, groundingIssues, groundingLocations);
+    // Each post-grounding check below fails with its code, its diagnostics, the eligible decision and the
+    // grounding issue categories and locations.
+    const validationError = (message: string, code: ValidationCheckCode, diagnostics: ValidationDiagnostics, citationDiagnostics?: GroundingCitationDiagnostics, itemCitations?: ItemCitationDiagnostics) =>
+      new AiContentValidationError(message, code, groundingDecision, diagnostics, groundingIssues, undefined, groundingLocations, citationDiagnostics, itemCitations);
 
     generatedPayload.grounding = {
       grounded: groundingData.grounded,
       confidence: groundingData.confidence,
-      issues: groundingData.issues as { message: string; severity: "warning" }[],
+      // The issues as returned: severities are never changed (an "error" cannot reach here). PROMPT_VERSION
+      // 1.7: the model-supplied location (including its unverified item id) is used only for the
+      // server-resolved audit diagnostic built above and is never persisted with the package.
+      issues: groundingData.issues.map(withoutModelLocation),
       sourceReferences: groundingData.sourceReferences.map((ref) => ({
         // The grounding call only ever sees this one document, and each excerpt was just verified
         // against its text, so the reference is attributed to it rather than to a model-supplied id.
@@ -952,9 +1139,13 @@ async function generateContentPackage(input: {
 
     setFailureStage("validation");
     await advanceJob(input.jobId, input.workerToken, "VALIDATING", "Validating generated content...");
+    // CP6 diagnostics: each of the six checks below throws with its stable code, bounded diagnostics
+    // (codes, sections, indices and schema paths only; never text) and the gate's eligible decision.
+    // The checks, their order and their messages are unchanged.
     const payloadCheck = aiGeneratedPayloadSchema.safeParse(generatedPayload);
     if (!payloadCheck.success) {
-      throw new AiContentValidationError(`Generated content failed schema validation: ${payloadCheck.error.message}`);
+      throw validationError(`Generated content failed schema validation: ${payloadCheck.error.message}`,
+        "package_schema_invalid", schemaDiagnostics(payloadCheck.error.issues));
     }
 
     const packageValidation = validateGeneratedContent({
@@ -1040,43 +1231,179 @@ async function generateContentPackage(input: {
     });
 
     if (!packageValidation.valid) {
-      throw new AiContentValidationError(packageValidation.errors.join("; "));
+      throw validationError(packageValidation.errors.join("; "),
+        "content_validation_failed", countOnlyDiagnostics("content_validation_failed", packageValidation.errors.length));
     }
 
-    // Deterministic excerpt verification against the actual source document text.
-    const excerptItems = [
-      ...generatedPayload.lessons.map((l, i) => ({ label: `Lesson ${i + 1}`, excerpt: l.sourceReferences[0]?.sourceExcerpt })),
-      ...generatedPayload.quizQuestions.map((q, i) => ({ label: `Quiz question ${i + 1}`, excerpt: q.sourceReference.sourceExcerpt })),
-      ...generatedPayload.scenarios.map((s, i) => ({ label: `Scenario ${i + 1}`, excerpt: s.sourceReference.sourceExcerpt })),
-      ...generatedPayload.flashcards.map((f, i) => ({ label: `Flashcard ${i + 1}`, excerpt: f.sourceReference.sourceExcerpt })),
-      ...generatedPayload.keyRules.map((r, i) => ({ label: `Key rule ${i + 1}`, excerpt: r.sourceReference.sourceExcerpt })),
+    // Phase 8 Task 2: the package must be copyable into a campaign (migration 042's rules) and carry its
+    // training details before it is saved for review. An approved package could not be regenerated.
+    const packageIssues = findGeneratedPackageIssues(payloadCheck.data);
+    if (packageIssues.length > 0) {
+      throw validationError(`Generated package failed validation: ${packageIssues[0]}`,
+        "package_rules_invalid", countOnlyDiagnostics("package_rules_invalid", packageIssues.length));
+    }
+
+    // Deterministic excerpt verification against the actual source document text. Each item also
+    // carries its section and index (diagnostics only; never its text).
+    const excerptItems: Array<{ label: string; excerpt: string | undefined; section: DiagnosticSection; index: number }> = [
+      ...generatedPayload.lessons.map((l, i) => ({ label: `Lesson ${i + 1}`, excerpt: l.sourceReferences[0]?.sourceExcerpt, section: "lessons" as const, index: i })),
+      ...generatedPayload.quizQuestions.map((q, i) => ({ label: `Quiz question ${i + 1}`, excerpt: q.sourceReference.sourceExcerpt, section: "quizQuestions" as const, index: i })),
+      ...generatedPayload.scenarios.map((s, i) => ({ label: `Scenario ${i + 1}`, excerpt: s.sourceReference.sourceExcerpt, section: "scenarios" as const, index: i })),
+      ...generatedPayload.flashcards.map((f, i) => ({ label: `Flashcard ${i + 1}`, excerpt: f.sourceReference.sourceExcerpt, section: "flashcards" as const, index: i })),
+      ...generatedPayload.keyRules.map((r, i) => ({ label: `Key rule ${i + 1}`, excerpt: r.sourceReference.sourceExcerpt, section: "keyRules" as const, index: i })),
     ];
     // sourceText is the complete, unmodified policy_documents.extracted_text (never shortened).
-    const excerptErrors = validateSourceExcerpts(excerptItems, sourceText);
+    const excerptCheck = findSourceExcerptFailures(excerptItems, sourceText);
+    const excerptErrors = sourceExcerptMessages(excerptItems, excerptCheck);
     if (excerptErrors.length > 0) {
-      throw new AiContentValidationError(`Source excerpt verification failed: ${excerptErrors[0]}`);
+      // PROMPT_VERSION 1.10: the citations are already rejected above; this only describes them (section,
+      // index, codes, booleans and bounded integers, never text) and cannot change the rejection.
+      const itemCitations = buildItemCitationFailureDiagnostics(excerptItems, excerptCheck.failures, sourceText);
+      throw validationError(`Source excerpt verification failed: ${excerptErrors[0]}`,
+        "source_excerpt_invalid", itemDiagnostics("source_excerpt_invalid",
+          excerptCheck.failures.map(({ index, reason }) => ({ section: excerptItems[index].section, index: excerptItems[index].index, reason })),
+          { sourceUnavailable: excerptCheck.sourceUnavailable }), undefined, itemCitations);
     }
 
     // A key rule may be short, but its (genuine) excerpt must actually be about that rule.
-    const relevanceErrors = validateKeyRuleEvidenceRelevance(
-      generatedPayload.keyRules.map((r, i) => ({ label: `Key rule ${i + 1}`, rule: r.rule, excerpt: r.sourceReference.sourceExcerpt })),
-    );
+    const relevanceItems = generatedPayload.keyRules.map((r, i) => ({ label: `Key rule ${i + 1}`, rule: r.rule, excerpt: r.sourceReference.sourceExcerpt }));
+    const relevanceErrors = validateKeyRuleEvidenceRelevance(relevanceItems);
     if (relevanceErrors.length > 0) {
-      throw new AiContentValidationError(`Source excerpt relevance check failed: ${relevanceErrors[0]}`);
+      throw validationError(`Source excerpt relevance check failed: ${relevanceErrors[0]}`,
+        "key_rule_relevance_failed", itemDiagnostics("key_rule_relevance_failed",
+          findKeyRuleRelevanceFailures(relevanceItems).map((index) => ({ section: "keyRules" as const, index, reason: "excerpt_does_not_support_rule" as const }))));
     }
 
     // The grounding call's own citations get the same verification: real, non-trivial passages of
     // the complete source text, never the omission marker.
-    const groundingErrors = validateSourceExcerpts(
-      generatedPayload.grounding.sourceReferences.map((ref, i) => ({ label: `Grounding reference ${i + 1}`, excerpt: ref.sourceExcerpt })),
-      sourceText,
-    );
+    const groundingItems = generatedPayload.grounding.sourceReferences.map((ref, i) => ({ label: `Grounding reference ${i + 1}`, excerpt: ref.sourceExcerpt }));
+    const groundingCheck = findSourceExcerptFailures(groundingItems, sourceText);
+    const groundingErrors = sourceExcerptMessages(groundingItems, groundingCheck);
     if (groundingErrors.length > 0) {
-      throw new AiContentValidationError(`Grounding reference verification failed: ${groundingErrors[0]}`);
+      // PROMPT_VERSION 1.9: the citations are already rejected above; this only describes why (booleans
+      // and bounded integers, never text) and cannot change the rejection, its code or its message.
+      const citationDiagnostics = buildGroundingCitationFailureDiagnostics(
+        groundingItems.map((item) => item.excerpt), groundingCheck.failures, sourceText, generatedPayload);
+      throw validationError(`Grounding reference verification failed: ${groundingErrors[0]}`,
+        "grounding_reference_invalid", itemDiagnostics("grounding_reference_invalid",
+          groundingCheck.failures.map(({ index, reason }) => ({ section: "grounding" as const, index, reason })),
+          { sourceUnavailable: groundingCheck.sourceUnavailable }), citationDiagnostics);
     }
 
     return generatedPayload;
 }
+
+/** Shown on a job that the kill switch returned to the queue. Fixed text; no configuration details. */
+export const AI_GENERATION_PAUSED_MESSAGE = "AI generation is paused. This request will continue when AI generation is available again.";
+
+/**
+ * Phase 8 Stage S1: returns a job interrupted by the kill switch to the queue WITHOUT using an
+ * attempt. Since Stage S2.2B it is used only when no provider request can have been sent in the
+ * attempt (tally.requestsPossiblySent === 0), so pauses before any request never exhaust the
+ * three-attempt limit; a pause after a request keeps its attempt (requeuePausedJobKeepingAttempt).
+ * The daily quota reservation is never refunded either way.
+ *
+ * No SQL function does this (fail_ai_generation_job keeps the claim's attempt and fails the job on
+ * the third claim), so this is a single compare-and-set UPDATE (the pattern requestHeldJob uses),
+ * matched on everything this worker's claim established:
+ *   - id and this worker's token: only the current owner can release the job (a reclaimed lease has
+ *     a different token, so a stale worker matches nothing);
+ *   - an in-progress status: never a completed, failed or cancelled job;
+ *   - the exact attempt_count read while owning the job: undoes exactly the one increment made by
+ *     this claim. Clearing the token means the same release can never match twice.
+ * lease_expiry_count is not touched: it only grows when an earlier lease really expired. The source
+ * pin, generation_requested_at (requested jobs stay requested; nothing is released), company and
+ * document are unchanged. next_attempt_at is cleared so the job is claimable once AI is re-enabled.
+ * Usage of any paid request already made in this attempt was recorded before this is called.
+ */
+async function releaseJobPausedByKillSwitch(job: ClaimedJob, workerToken: string): Promise<AiJobOutcome> {
+  if (!Number.isInteger(job.attempt_count) || job.attempt_count < 1) {
+    reportServerError(new Error("Paused AI job has no claimed attempt to return."), {
+      component: "ai", operation: "release_paused_job", failure_scope: "background_job", job_id: job.id,
+    });
+    return "error";
+  }
+
+  const { data, error } = await supabaseAdmin
+    .from("ai_generation_jobs")
+    .update({
+      status: "QUEUED",
+      attempt_count: job.attempt_count - 1,
+      worker_token: null,
+      lease_expires_at: null,
+      next_attempt_at: null,
+      last_message: AI_GENERATION_PAUSED_MESSAGE,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", job.id)
+    .eq("worker_token", workerToken)
+    .in("status", [...IN_PROGRESS_STATUSES])
+    .eq("attempt_count", job.attempt_count)
+    .select("id")
+    .maybeSingle<{ id: string }>();
+
+  if (error) {
+    // The job stays leased; once the lease expires the normal recovery applies.
+    reportServerError(error, { component: "ai", operation: "release_paused_job", failure_scope: "background_job", job_id: job.id });
+    return "error";
+  }
+
+  // No row: this worker no longer owns the job (lease reclaimed or job moved on). Nothing changed.
+  return data ? "paused" : "lease_lost";
+}
+
+/**
+ * Phase 8 Stage S2.2B: a kill-switch pause after a provider request was (or may have been) sent.
+ * The attempt was paid for, so it is kept: the job is re-queued through fail_ai_generation_job
+ * (retryable, no delay), the same owner-checked path as every retryable failure. That SQL function
+ * only changes the job while this worker's token still owns it in an in-progress status (a newer
+ * claim always has a new token), keeps attempt_count, clears the token and lease, and leaves the
+ * source pin and generation request unchanged. On the third attempt it marks the job FAILED, as for
+ * any other retryable failure: three paid attempts are used up. No daily quota is refunded. Usage of
+ * the paid requests was recorded before this is called.
+ */
+async function requeuePausedJobKeepingAttempt(
+  job: ClaimedJob,
+  workerToken: string,
+  providerName: string,
+  failureStage: AiJobFailureStage,
+  usage: AttemptUsageSummary | null,
+): Promise<AiJobOutcome> {
+  const lastAttempt = job.attempt_count >= AI_JOB_MAX_ATTEMPTS;
+  const { data, error } = await supabaseAdmin.rpc("fail_ai_generation_job", {
+    p_job_id: job.id,
+    p_worker_token: workerToken,
+    p_message: lastAttempt ? FAILED_JOB_MESSAGE : AI_GENERATION_PAUSED_MESSAGE,
+    p_retryable: true,
+    p_retry_delay_seconds: 0,
+  });
+
+  if (error) {
+    // The job stays leased; claim_ai_generation_jobs recovers it once the lease expires.
+    reportServerError(error, { component: "ai", operation: "requeue_paused_job", failure_scope: "background_job", provider: providerName, job_id: job.id });
+    return "error";
+  }
+
+  if (data === "QUEUED") {
+    return "paused";
+  }
+
+  if (data !== "FAILED") {
+    return "lease_lost";
+  }
+
+  await logAuditOrReport(job.company_id, job.created_by, "AI Generation Failed", job.id, {
+    policyId: job.policy_id,
+    policyDocumentId: job.policy_document_id,
+    failureStage,
+    reason: AI_GENERATION_PAUSED_ATTEMPTS_EXHAUSTED_CODE,
+    ...(usage ? { usage } : {}),
+  }, providerName);
+  return "failed";
+}
+
+/** Audit reason when a pause after paid requests used the job's last attempt. */
+export const AI_GENERATION_PAUSED_ATTEMPTS_EXHAUSTED_CODE = "paused_after_provider_requests_attempts_exhausted";
 
 async function failJob(
   jobId: string,
@@ -1089,6 +1416,40 @@ async function failJob(
 ): Promise<AiJobOutcome> {
   const failureCode = error instanceof AiContentValidationError ? error.failureCode
     : error instanceof AiSourceNotReadyError || error instanceof AiJobSourcePinError || error instanceof AiContentProvenanceError ? error.code : undefined;
+  // Stage R9.5: a blocked grounding decision (reason codes and counts only, never issue text). CP6: also
+  // the eligible decision when a later validation check failed (same summary: codes and counts only).
+  const groundingDecision = error instanceof AiContentValidationError ? error.groundingDecision : undefined;
+  // CP6 diagnostics: rebuilt from allowlists before storage, so nothing outside the bounded shape can be written.
+  const validationDiagnostics = error instanceof AiContentValidationError && error.diagnostics
+    ? sanitizeValidationDiagnostics(error.diagnostics)
+    : null;
+  // PROMPT_VERSION 1.6: grounding issue counts per allowlisted category, rebuilt from the allowlists before storage.
+  const groundingIssueCategories = error instanceof AiContentValidationError && error.groundingIssues
+    ? sanitizeGroundingIssueDiagnostics(error.groundingIssues)
+    : null;
+  // PROMPT_VERSION 1.7: grounding issue locations, rebuilt from the allowlists before storage (codes and indices only).
+  const groundingIssueLocations = error instanceof AiContentValidationError && error.groundingIssueLocations
+    ? sanitizeGroundingIssueLocations(error.groundingIssueLocations)
+    : null;
+  // Invalid-JSON investigation: rebuilt from the allowlists before storage (structure only, never text).
+  const providerOutputDiagnostics = error instanceof AiContentValidationError && error.outputDiagnostics
+    ? sanitizeProviderOutputDiagnostics(error.outputDiagnostics)
+    : null;
+  // PROMPT_VERSION 1.9: grounding citation failure diagnostics, rebuilt from the allowlists before storage
+  // (index, reason code, booleans and bounded integers only). Audit metadata only: never a Sentry tag.
+  const groundingCitationDiagnostics = error instanceof AiContentValidationError && error.groundingCitationDiagnostics
+    ? sanitizeGroundingCitationDiagnostics(error.groundingCitationDiagnostics)
+    : null;
+  // PROMPT_VERSION 1.10: item citation failure diagnostics, rebuilt from the allowlists before storage
+  // (section, index, codes, booleans and bounded integers only). Audit metadata only: never a Sentry tag.
+  const itemCitationDiagnostics = error instanceof AiContentValidationError && error.itemCitationDiagnostics
+    ? sanitizeItemCitationDiagnostics(error.itemCitationDiagnostics)
+    : null;
+  // 2026-12-14: which provider failure it was (kind, error class, HTTP status, allowlisted provider error
+  // type/code), rebuilt from the allowlists before storage. Audit metadata only: never a Sentry tag.
+  const providerFailure = (error instanceof AiProviderRejectedError || error instanceof AiProviderTransientError) && error.providerFailure
+    ? sanitizeProviderFailureDiagnostics(error.providerFailure)
+    : null;
   reportServerError(error, {
     component: "ai",
     operation: "process_generation_job",
@@ -1097,6 +1458,7 @@ async function failJob(
     job_id: jobId,
     attempt: job?.attempt_count,
     ...(failureCode ? { error_code: failureCode } : {}),
+    ...(groundingDecision ? groundingDecisionSentryTags(groundingDecision) : {}),
   });
 
   // The database decides between re-queueing and FAILED from the attempt count,
@@ -1144,11 +1506,33 @@ async function failJob(
       ...(error instanceof AiSourceTextTooLargeError
         ? { reason: SOURCE_TEXT_TOO_LARGE_CODE, source: sourceUsage(error.sourceCharacters, 0) }
         : {}),
+      ...(groundingDecision ? { groundingDecision: groundingDecisionSummary(groundingDecision) } : {}),
+      ...(groundingIssueCategories ? { groundingIssueCategories } : {}),
+      ...(groundingIssueLocations ? { groundingIssueLocations } : {}),
+      ...(validationDiagnostics ? { validationDiagnostics } : {}),
+      ...(groundingCitationDiagnostics ? { groundingCitationDiagnostics } : {}),
+      ...(itemCitationDiagnostics ? { itemCitationDiagnostics } : {}),
+      ...(providerOutputDiagnostics ? { providerOutputDiagnostics } : {}),
+      ...(providerFailure ? { providerFailure } : {}),
       ...(usage ? { usage } : {}),
     }, providerName);
   }
 
   return "failed";
+}
+
+/** Stage R9.5: the grounding decision as Sentry tags (codes and numbers only; allowlisted in sentry-server). */
+function groundingDecisionSentryTags(decision: GroundingDecision) {
+  return {
+    outcome: decision.outcome === "eligible" ? "grounding_eligible" : "grounding_blocked",
+    grounding_reasons: decision.reasons.join(","),
+    grounding_confidence: decision.confidence ?? "invalid",
+    grounding_threshold: decision.threshold,
+    grounding_error_issues: decision.errorIssueCount,
+    grounding_warning_issues: decision.warningIssueCount,
+    grounding_references: decision.referenceCount,
+    grounding_document_id_mismatches: decision.documentIdMismatchCount,
+  };
 }
 
 type AttemptUsageSummary = {
@@ -1267,12 +1651,16 @@ export async function processAiGenerationJob(input: {
   let job: ClaimedJob | null = null;
   let failureStage: AiJobFailureStage = "setup";
   const tally = createUsageTally();
-  const configuredModel = process.env.OPENAI_MODEL || "gpt-4.1-mini";
+  // Label for usage rows only, when the provider reported no model; the factory requires OPENAI_MODEL.
+  // Same value as GPT_6_LUNA_MODEL (providers/openai.provider.ts), kept literal so this module does not import the SDK.
+  const configuredModel = process.env.OPENAI_MODEL || "gpt-6-luna";
 
   try {
     job = await loadOwnedJob(input.jobId, input.workerToken);
     const context = await loadJobSource(job);
 
+    // Phase 8 Stage S1: also covers direct calls of this function (not only the worker loop).
+    assertAiGenerationEnabled();
     const provider = getAIProvider();
     providerName = provider.constructor.name === "OpenAIProvider" ? "openai" : "mock";
     // Bounds every provider request (timeouts, SDK retry, abort) by this attempt's deadline.
@@ -1280,6 +1668,12 @@ export async function processAiGenerationJob(input: {
     // The complete extracted text, unmodified: loadJobSource has already refused anything longer
     // than SOURCE_TEXT_CHAR_BUDGET, so nothing is ever cut to fit.
     const sourceText = context.sourceText;
+    // Stage R9.5: the decision of content that passed the grounding gate (codes and counts only).
+    let groundingDecision: GroundingDecision | null = null;
+    // PROMPT_VERSION 1.6: the grounding issue counts per allowlisted category (counts only).
+    let groundingIssues: GroundingIssueDiagnostics | null = null;
+    // PROMPT_VERSION 1.7: where those issues are (codes and server-resolved indices only).
+    let groundingLocations: GroundingIssueLocationDiagnostics | null = null;
 
     const generatedPayload = await generateContentPackage({
       jobId: input.jobId,
@@ -1293,6 +1687,11 @@ export async function processAiGenerationJob(input: {
       tally,
       setFailureStage: (stage) => {
         failureStage = stage;
+      },
+      recordGroundingDecision: (decision, issues, locations) => {
+        groundingDecision = decision;
+        groundingIssues = issues;
+        groundingLocations = locations ?? null;
       },
     });
 
@@ -1316,10 +1715,15 @@ export async function processAiGenerationJob(input: {
       },
     });
 
+    const groundingIssueCategories = groundingIssues ? sanitizeGroundingIssueDiagnostics(groundingIssues) : null;
+    const groundingIssueLocations = groundingLocations ? sanitizeGroundingIssueLocations(groundingLocations) : null;
     await logAuditOrReport(job.company_id, job.created_by, "AI Generation Completed", input.jobId, {
       policyId: job.policy_id,
       policyDocumentId: job.policy_document_id,
       source: sourceUsage(sourceText.length, sourceText.length),
+      ...(groundingDecision ? { groundingDecision: groundingDecisionSummary(groundingDecision) } : {}),
+      ...(groundingIssueCategories ? { groundingIssueCategories } : {}),
+      ...(groundingIssueLocations ? { groundingIssueLocations } : {}),
       ...(usage ? { usage } : {}),
     }, providerName);
 
@@ -1329,6 +1733,14 @@ export async function processAiGenerationJob(input: {
     const usage = job && tally.providerCalls > 0
       ? await recordAttemptUsage({ job, jobId: input.jobId, committed: false, tally, providerName, configuredModel })
       : null;
+
+    if (error instanceof AiGenerationDisabledError && job) {
+      // Phase 8 Stage S2.2B: the attempt is returned only when no provider request can have been sent
+      // in it; otherwise the pause keeps the attempt. The daily quota reservation is never refunded.
+      return tally.requestsPossiblySent === 0
+        ? releaseJobPausedByKillSwitch(job, input.workerToken)
+        : requeuePausedJobKeepingAttempt(job, input.workerToken, providerName, failureStage, usage);
+    }
 
     if (error instanceof AiJobLeaseLostError) {
       reportServerError(error, {
@@ -1346,7 +1758,38 @@ export async function processAiGenerationJob(input: {
   }
 }
 
-export type AiWorkerRunSummary = { claimed: number } & Record<AiJobOutcome, number>;
+export type AiWorkerRunSummary = {
+  claimed: number;
+  /** The run claimed nothing on purpose: AI generation disabled (S1) or invalid quota configuration (S2.1). */
+  skipped?: typeof AI_WORKER_SKIPPED_DISABLED | typeof AI_WORKER_SKIPPED_QUOTA_CONFIGURATION;
+  /** Phase 8 Stage S2.1: the global daily attempt quota is used up; nothing more is claimed today (UTC). */
+  globalDailyQuotaReached: boolean;
+  /** Phase 8 Stage S2.1: eligible jobs passed over because their company used its daily quota (a count only). */
+  companyQuotaSkips: number;
+  /** The claim found no eligible job (and the global quota was not the reason). */
+  queueEmpty: boolean;
+} & Record<AiJobOutcome, number>;
+
+/** Phase 8 Stage S1: the run did nothing because AI generation is disabled (not a failure). */
+export const AI_WORKER_SKIPPED_DISABLED = "ai_generation_disabled" as const;
+/** Phase 8 Stage S2.1: the run did nothing because the daily attempt quota configuration is missing or invalid. */
+export const AI_WORKER_SKIPPED_QUOTA_CONFIGURATION = "ai_quota_configuration_invalid" as const;
+
+type ClaimResult = { jobs: Array<{ id: string }>; globalQuotaExhausted: boolean; companyQuotaSkips: number };
+
+/** The jsonb result of claim_ai_generation_jobs (migration 035), validated strictly. */
+function parseClaimResult(data: unknown): ClaimResult {
+  const value = data as { jobs?: unknown; global_quota_exhausted?: unknown; company_quota_skips?: unknown } | null;
+  if (
+    !value || typeof value !== "object" || !Array.isArray(value.jobs)
+    || !value.jobs.every((job) => job && typeof job === "object" && typeof (job as { id?: unknown }).id === "string")
+    || typeof value.global_quota_exhausted !== "boolean"
+    || !Number.isInteger(value.company_quota_skips) || (value.company_quota_skips as number) < 0
+  ) {
+    throw new Error("Unexpected result from claim_ai_generation_jobs.");
+  }
+  return { jobs: value.jobs as Array<{ id: string }>, globalQuotaExhausted: value.global_quota_exhausted, companyQuotaSkips: value.company_quota_skips as number };
+}
 
 /**
  * Cron worker entry point: claims and processes jobs one at a time until the
@@ -1360,15 +1803,12 @@ export async function processQueuedAiGenerationJobs(options: {
   runBudgetMs?: number;
   now?: () => number;
 } = {}): Promise<AiWorkerRunSummary> {
-  assertAIProviderConfiguration();
-  const maxJobs = options.maxJobs ?? AI_WORKER_MAX_JOBS_PER_RUN;
-  const claimWindowMs = options.claimWindowMs ?? AI_WORKER_CLAIM_WINDOW_MS;
-  const jobTimeBudgetMs = options.jobTimeBudgetMs ?? AI_JOB_TIME_BUDGET_MS;
-  const runBudgetMs = options.runBudgetMs ?? AI_WORKER_RUN_BUDGET_MS;
-  const now = options.now ?? Date.now;
-  const startedAt = now();
   const summary: AiWorkerRunSummary = {
     claimed: 0,
+    globalDailyQuotaReached: false,
+    companyQuotaSkips: 0,
+    queueEmpty: false,
+    paused: 0,
     completed: 0,
     already_completed: 0,
     retry_scheduled: 0,
@@ -1377,21 +1817,63 @@ export async function processQueuedAiGenerationJobs(options: {
     error: 0,
   };
 
+  // Phase 8 Stage S1: while AI generation is disabled the worker claims nothing and creates no
+  // provider. This is an intended state, reported as skipped rather than as a failure.
+  if (!isAiGenerationEnabled()) {
+    return { ...summary, skipped: AI_WORKER_SKIPPED_DISABLED };
+  }
+
+  // Phase 8 Stage S2.1: the daily attempt quotas come only from server-side configuration. Missing or
+  // invalid configuration claims nothing (no unlimited fallback); it is reported, by setting name only.
+  const quota = readAiGenerationQuotaConfig();
+  if (!quota.valid) {
+    reportServerError(new Error("AI generation daily attempt quota configuration is missing or invalid."), {
+      component: "ai",
+      operation: "read_ai_quota_configuration",
+      failure_scope: "background_job",
+      error_code: AI_WORKER_SKIPPED_QUOTA_CONFIGURATION,
+      outcome: `invalid_settings:${quota.invalidSettings.join(",")}`,
+    });
+    return { ...summary, skipped: AI_WORKER_SKIPPED_QUOTA_CONFIGURATION };
+  }
+
+  assertAIProviderConfiguration();
+  const maxJobs = options.maxJobs ?? AI_WORKER_MAX_JOBS_PER_RUN;
+  const claimWindowMs = options.claimWindowMs ?? AI_WORKER_CLAIM_WINDOW_MS;
+  const jobTimeBudgetMs = options.jobTimeBudgetMs ?? AI_JOB_TIME_BUDGET_MS;
+  const runBudgetMs = options.runBudgetMs ?? AI_WORKER_RUN_BUDGET_MS;
+  const now = options.now ?? Date.now;
+  const startedAt = now();
+
   while (summary.claimed < maxJobs && now() - startedAt < claimWindowMs) {
+    // Phase 8 Stage S1: the switch may change during a run; never claim another job while it is off.
+    if (!isAiGenerationEnabled()) {
+      summary.skipped = AI_WORKER_SKIPPED_DISABLED;
+      break;
+    }
+
     // A fresh token per claim: ownership belongs to one job attempt, not to the run.
     const workerToken = randomUUID();
+    // Phase 8 Stage S2.1: the claim reserves one global and one company attempt atomically, in its
+    // own transaction, and skips jobs of companies that have used their daily quota.
     const { data, error } = await supabaseAdmin.rpc("claim_ai_generation_jobs", {
       p_worker_token: workerToken,
       p_batch_size: 1,
       p_lease_seconds: AI_JOB_LEASE_SECONDS,
+      p_global_daily_attempt_limit: quota.globalDailyAttemptLimit,
+      p_company_daily_attempt_limit: quota.companyDailyAttemptLimit,
     });
 
     if (error) {
       throw new Error(`Failed to claim AI generation jobs: ${error.message}`);
     }
 
-    const claimed = (Array.isArray(data) ? data : []) as Array<{ id: string }>;
+    const result = parseClaimResult(data);
+    summary.companyQuotaSkips += result.companyQuotaSkips;
+    const claimed = result.jobs;
     if (claimed.length === 0) {
+      if (result.globalQuotaExhausted) summary.globalDailyQuotaReached = true;
+      else summary.queueEmpty = true;
       break;
     }
 

@@ -1,14 +1,15 @@
 "use client";
 
 import Link from "next/link";
-import { Home, Users, BookOpenCheck, FileText, BarChart3, BadgeCheck, Settings } from "lucide-react";
+import { Home, Users, BookOpenCheck, FileText, ClipboardCheck, BarChart3, BadgeCheck, Settings } from "lucide-react";
 import type { AdminNavItem } from "@/types/admin";
 
-const iconMap = {
+const iconMap: Record<AdminNavItem["icon"], typeof Home> = {
   home: Home,
   users: Users,
   campaigns: BookOpenCheck,
   policies: FileText,
+  "content-review": ClipboardCheck,
   reports: BarChart3,
   certificates: BadgeCheck,
   settings: Settings,

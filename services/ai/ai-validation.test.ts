@@ -313,26 +313,34 @@ jest.mock("@/lib/supabase/admin", () => ({
   },
 }));
 jest.mock("@/services/ai/ai-provider-factory", () => ({ getAIProvider: jest.fn() }));
+// Stage R9.5: the real module (costColumnsFor is used when a job completes); only the write is stubbed.
+// The previous stub predated Stage 2D (estimateAiCost, no costColumnsFor) and was never reached.
 jest.mock("@/services/ai/ai-usage.service", () => ({
-  estimateAiCost: jest.fn(() => 0.001),
+  ...jest.requireActual<typeof import("@/services/ai/ai-usage.service")>("@/services/ai/ai-usage.service"),
   recordAiUsage: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
 }));
 
 import { getAIProvider } from "@/services/ai/ai-provider-factory";
 import { processAiGenerationJob } from "@/services/ai/ai-job.service";
 import { createAiJobDbFake, type AiJobDbFake } from "@/test/mocks/ai-job-db-fake";
+import { MockAIProvider } from "@/services/ai/mock-ai-provider";
+import { POLICY_SOURCE_TEXT } from "@/test/fixtures/openai-provider-responses";
 
 const WORKER_TOKEN = "11111111-1111-4111-8111-111111111111";
 
-/** Seeds a job already claimed by WORKER_TOKEN, with a matching policy and document. */
-function makeDb() {
+/**
+ * Seeds a job already claimed by WORKER_TOKEN, with a matching policy and document. Stage R9.5: the
+ * document is the shared fixture text that the MockAIProvider's generated content validates against
+ * (the short SOURCE_TEXT above cannot satisfy the item-count and excerpt rules), so a job can complete.
+ */
+function makeDb(extractedText = POLICY_SOURCE_TEXT) {
   const db = createAiJobDbFake();
   mockDb.current = db;
   db.tables.policies.push({ id: "policy-001", company_id: "co-001", title: "Fire Safety Policy" });
-  db.tables.policy_documents.push({ id: "doc-001", policy_id: "policy-001", company_id: "co-001", ...readyV2Source(SOURCE_TEXT) });
+  db.tables.policy_documents.push({ id: "doc-001", policy_id: "policy-001", company_id: "co-001", ...readyV2Source(extractedText) });
   db.tables.ai_generation_jobs.push({
     // Stage 2E.3: created for this document's current source.
-    ...sourcePinFor(SOURCE_TEXT),
+    ...sourcePinFor(extractedText),
     id: "job-001", company_id: "co-001", policy_id: "policy-001", policy_document_id: "doc-001",
     campaign_id: null, created_by: "user-001", status: "ANALYZING", attempt_count: 1,
     worker_token: WORKER_TOKEN, lease_expires_at: db.iso(db.now() + 600_000),
@@ -340,55 +348,62 @@ function makeDb() {
   return db;
 }
 
-function makeGroundingProvider(grounded: boolean, confidence: number) {
-  return {
-    analyzePolicy: jest.fn<() => Promise<{ success: boolean; data: Record<string, unknown> }>>().mockResolvedValue({ success: false, data: {} }),
-    generateSummary: jest.fn<() => Promise<{ success: boolean; data: Record<string, unknown> }>>().mockResolvedValue({ success: false, data: {} }),
-    generateLearningObjectives: jest.fn<() => Promise<{ success: boolean; data: string[] }>>().mockResolvedValue({ success: false, data: [] }),
-    generateLessons: jest.fn<() => Promise<{ success: boolean; data: unknown[] }>>().mockResolvedValue({ success: false, data: [] }),
-    generateQuiz: jest.fn<() => Promise<{ success: boolean; data: unknown[] }>>().mockResolvedValue({ success: false, data: [] }),
-    generateScenarios: jest.fn<() => Promise<{ success: boolean; data: unknown[] }>>().mockResolvedValue({ success: false, data: [] }),
-    generateFlashcards: jest.fn<() => Promise<{ success: boolean; data: unknown[] }>>().mockResolvedValue({ success: false, data: [] }),
-    generateKeyRules: jest.fn<() => Promise<{ success: boolean; data: unknown[] }>>().mockResolvedValue({ success: false, data: [] }),
-    validateContentGrounding: jest.fn<() => Promise<{ success: boolean; data: { grounded: boolean; confidence: number; issues: unknown[]; sourceReferences: unknown[] } }>>().mockResolvedValue({
-      success: true,
-      data: { grounded, confidence, issues: [], sourceReferences: [] },
-    }),
-    generateRiskInsight: jest.fn<() => Promise<{ success: boolean; data: Record<string, unknown> }>>().mockResolvedValue({ success: true, data: {} }),
+/**
+ * Stage R9.5: the real MockAIProvider completes every generation step; only its grounding verdict is
+ * replaced. The job therefore reaches the actual grounding gate in processAiGenerationJob (and, when
+ * the verdict is eligible, the actual atomic completion), instead of failing at the first step.
+ */
+function makeGroundingProvider(patch: { grounded: boolean; confidence: number }) {
+  const provider = new MockAIProvider();
+  const realGrounding = provider.validateContentGrounding.bind(provider);
+  const groundingCalls = { count: 0 };
+  provider.validateContentGrounding = async (document, text, generatedPayload) => {
+    groundingCalls.count += 1;
+    const response = await realGrounding(document, text, generatedPayload);
+    return { ...response, data: { ...response.data, ...patch } };
   };
+  return { provider, groundingCalls };
 }
 
 const jobInput = { jobId: "job-001", workerToken: WORKER_TOKEN };
+const failCalls = (db: AiJobDbFake) => db.rpcCalls.filter((call) => call.name === "fail_ai_generation_job");
+const completeCalls = (db: AiJobDbFake) => db.rpcCalls.filter((call) => call.name === "complete_ai_generation_job");
 
-describe("processAiGenerationJob — grounding confidence enforcement", () => {
+describe("processAiGenerationJob — grounding confidence enforcement (reaches the real gate)", () => {
   beforeEach(() => { jest.clearAllMocks(); });
 
-  it("does not mark the job ready when grounded=true but confidence=0.69 (below threshold)", async () => {
+  it.each([
+    ["grounded=true, confidence=0.69 (below the threshold)", { grounded: true, confidence: 0.69 }],
+    ["grounded=false, confidence=0.95", { grounded: false, confidence: 0.95 }],
+  ])("blocks %s: FAILED without retry, completion never called, nothing persisted", async (_label, patch) => {
     const db = makeDb();
-    // Generation fails before grounding is even reached — but we test the condition by
-    // having the provider return grounding data regardless. The generation fails first.
-    // So: test grounding condition directly via the constant.
-    expect(0.69 < GROUNDING_CONFIDENCE_THRESHOLD).toBe(true);
-    // And verify the job is re-queued, not made ready, when generation fails (coverage).
-    (getAIProvider as ReturnType<typeof jest.fn>).mockReturnValue(makeGroundingProvider(true, 0.69));
-    await expect(processAiGenerationJob(jobInput)).resolves.toBe("retry_scheduled");
-    expect(db.tables.ai_generation_jobs[0].status).toBe("QUEUED");
+    const { provider, groundingCalls } = makeGroundingProvider(patch);
+    (getAIProvider as ReturnType<typeof jest.fn>).mockReturnValue(provider);
+
+    await expect(processAiGenerationJob(jobInput)).resolves.toBe("failed");
+
+    expect(groundingCalls.count).toBe(1); // the gate was reached, not an earlier step
+    expect(db.tables.ai_generation_jobs[0].status).toBe("FAILED");
+    expect(failCalls(db)).toHaveLength(1);
+    expect(failCalls(db)[0].args.p_retryable).toBe(false);
+    expect(completeCalls(db)).toHaveLength(0);
     expect(db.tables.generated_content).toHaveLength(0);
   });
 
-  it("does not mark the job ready when grounded=false regardless of confidence", async () => {
+  it.each([
+    ["confidence=0.70 (exactly the threshold)", { grounded: true, confidence: 0.70 }],
+    ["confidence=0.95", { grounded: true, confidence: 0.95 }],
+  ])("lets grounded=true with %s through to READY_FOR_REVIEW with all nine rows", async (_label, patch) => {
+    expect(patch.confidence >= GROUNDING_CONFIDENCE_THRESHOLD).toBe(true);
     const db = makeDb();
-    (getAIProvider as ReturnType<typeof jest.fn>).mockReturnValue(makeGroundingProvider(false, 0.95));
-    await processAiGenerationJob(jobInput);
-    expect(db.tables.ai_generation_jobs[0].status).not.toBe("READY_FOR_REVIEW");
-    expect(db.tables.generated_content).toHaveLength(0);
-  });
+    const { provider, groundingCalls } = makeGroundingProvider(patch);
+    (getAIProvider as ReturnType<typeof jest.fn>).mockReturnValue(provider);
 
-  it("confidence=0.70 is at the threshold and would pass the grounding check", () => {
-    expect(0.70 >= GROUNDING_CONFIDENCE_THRESHOLD).toBe(true);
-  });
+    await expect(processAiGenerationJob(jobInput)).resolves.toBe("completed");
 
-  it("confidence=0.95 with grounded=true passes the grounding check", () => {
-    expect(0.95 >= GROUNDING_CONFIDENCE_THRESHOLD && true).toBe(true);
+    expect(groundingCalls.count).toBe(1);
+    expect(db.tables.ai_generation_jobs[0].status).toBe("READY_FOR_REVIEW");
+    expect(completeCalls(db)).toHaveLength(1);
+    expect(db.tables.generated_content).toHaveLength(9);
   });
 });

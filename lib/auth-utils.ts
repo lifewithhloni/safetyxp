@@ -43,8 +43,18 @@ export function isAdminRoutePath(pathname: string) {
   return pathname === "/admin" || pathname.startsWith("/admin/");
 }
 
+/**
+ * Employee Integration Phase 1: employee training routes are protected with their sub-paths
+ * (/lesson/<missionId> and so on), matched on the "/" boundary so /lessonx is not included.
+ */
+export const employeeRoutePrefixes = ["/today", "/lesson", "/quick-check", "/scenario", "/mission-complete"];
+
+export function isEmployeeRoutePath(pathname: string) {
+  return employeeRoutePrefixes.some((prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`));
+}
+
 export function isProtectedRoutePath(pathname: string) {
-  return isAdminRoutePath(pathname) || protectedRoutes.includes(pathname);
+  return isAdminRoutePath(pathname) || isEmployeeRoutePath(pathname) || protectedRoutes.includes(pathname);
 }
 
 export function getRedirectTargetForRole(role: UserRole | null | undefined) {

@@ -4,6 +4,10 @@ import { useRouter } from "next/navigation";
 import { useRef, useState, type ReactNode } from "react";
 import { AlertTriangle, CheckCircle2, Loader2, RotateCw, XCircle } from "lucide-react";
 import { policyLoginLocation } from "@/components/admin/policy-document-upload";
+import {
+  DOCUMENT_EXTRACTION_FAILURE_MESSAGES,
+  isDocumentExtractionFailureCode,
+} from "@/lib/uploads/document-extraction-failure";
 
 /**
  * Recovery stage R4c: the "Retry" action of one row of the admin policy document list. It only calls
@@ -55,14 +59,21 @@ const result = (tone: RetryResultTone, message: string, refresh: boolean): Retry
 
 /**
  * Maps a 200 body of the retry route to feedback. Only the route's documented values are accepted:
- *   { success, documentId, extractionStatus: "failed" }
+ *   { success, documentId, extractionStatus: "failed", failureCode? }
  *   { success, documentId, extractionStatus: "ready", structureStatus, jobId, jobStatus }
  * Anything else is "incomplete" (the page is still refreshed to show the stored status).
  */
 function interpretSuccessBody(body: unknown, documentId: string): RetryOutcome {
   if (field(body, "success") !== true || field(body, "documentId") !== documentId) return result("error", RETRY_MESSAGES.incomplete, true);
   const extraction = field(body, "extractionStatus");
-  if (extraction === "failed") return result("error", RETRY_MESSAGES.extractionFailed, true);
+  if (extraction === "failed") {
+    // Only a known failure code is turned into text; anything else keeps the general message.
+    const failureCode = field(body, "failureCode");
+    const message = isDocumentExtractionFailureCode(failureCode)
+      ? `Text extraction failed again. ${DOCUMENT_EXTRACTION_FAILURE_MESSAGES[failureCode]}`
+      : RETRY_MESSAGES.extractionFailed;
+    return result("error", message, true);
+  }
   if (extraction !== "ready") return result("error", RETRY_MESSAGES.incomplete, true);
 
   const structure = field(body, "structureStatus");

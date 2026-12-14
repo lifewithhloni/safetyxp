@@ -81,8 +81,8 @@ const OPERATIONS: Array<[string, string, number, unknown, Call]> = [
   ["lessons", "lesson_list", 8_000, validLessonListOutput, (p) => p.generateLessons(metadata, analysis, POLICY_SOURCE_TEXT)],
   ["quiz", "quiz_question_list", 4_000, validQuizListOutput, (p) => p.generateQuiz(metadata, analysis, POLICY_SOURCE_TEXT)],
   ["scenarios", "scenario_list", 4_000, validScenarioListOutput, (p) => p.generateScenarios(metadata, analysis, POLICY_SOURCE_TEXT)],
-  ["flashcards", "flashcard_list", 3_500, validFlashcardListOutput, (p) => p.generateFlashcards(metadata, analysis, POLICY_SOURCE_TEXT)],
-  ["key rules", "key_rule_list", 3_500, validKeyRuleListOutput, (p) => p.generateKeyRules(metadata, analysis, POLICY_SOURCE_TEXT)],
+  ["flashcards", "flashcard_list", 6_000, validFlashcardListOutput, (p) => p.generateFlashcards(metadata, analysis, POLICY_SOURCE_TEXT)],
+  ["key rules", "key_rule_list", 6_000, validKeyRuleListOutput, (p) => p.generateKeyRules(metadata, analysis, POLICY_SOURCE_TEXT)],
   ["grounding", "content_grounding_result", 2_500, validGroundingOutput, (p) => p.validateContentGrounding(metadata, POLICY_SOURCE_TEXT, generatedPayload)],
 ];
 
@@ -112,8 +112,9 @@ describe("per-operation max_output_tokens", () => {
       lesson_list: 8_000,
       quiz_question_list: 4_000,
       scenario_list: 4_000,
-      flashcard_list: 3_500,
-      key_rule_list: 3_500,
+      // PROMPT_VERSION 1.8 correction: the only two limits raised (from 3,500).
+      flashcard_list: 6_000,
+      key_rule_list: 6_000,
       content_grounding_result: 2_500,
     });
     // Every generation format has a distinct entry; nothing shares a single global limit by default.
@@ -211,7 +212,7 @@ describe("incomplete and unusable responses", () => {
   it.each(cases)("%s: fails with a fixed reason code, no content, no model text, usage kept", async (_label, body, code, message) => {
     const { provider } = providerReturning(body);
     const result = await provider.generateLessons(metadata, analysis, POLICY_SOURCE_TEXT);
-    expect(result).toEqual({ success: false, data: [], errors: [message], failureKind: "content", failureCode: code, usage: REPORTED_USAGE });
+    expect(result).toEqual({ success: false, data: [], errors: [message], failureKind: "content", failureCode: code, outputDiagnostics: expect.objectContaining({ version: 1, responseStatus: expect.any(String) }), usage: REPORTED_USAGE });
     // The diagnostics never carry model output or policy text.
     expect(JSON.stringify(result)).not.toMatch(/Spotting|lesson-1|Fire hazards include|shift supervisor/);
   });

@@ -1,6 +1,27 @@
 import { APIConnectionError, APIError, APIUserAbortError, ContentFilterFinishReasonError, LengthFinishReasonError } from "openai/error";
 import { ZodError } from "zod";
 import type { AiProviderFailureKind, AiProviderOutputFailureCode, AiProviderUsage } from "@/types/ai-content";
+import type { ProviderOutputDiagnostics } from "@/services/ai/provider-output-diagnostics";
+
+/**
+ * Stage R7: billing exhaustion (no API credit or quota left on the account). Retrying cannot
+ * succeed, so it is never transient. OpenAI reports it on HTTP 429 with `type: "insufficient_quota"`
+ * (observed live in Phase 8: `type: "insufficient_quota"`, `code: "credit_balance_exhausted"`);
+ * older responses carry `"insufficient_quota"` in `code`. The SDK copies the response body's error
+ * `type` and `code` onto APIError. Every other 429 (ordinary rate limiting) stays transient.
+ */
+const BILLING_EXHAUSTED_TYPES: ReadonlySet<string> = new Set(["insufficient_quota"]);
+const BILLING_EXHAUSTED_CODES: ReadonlySet<string> = new Set(["insufficient_quota", "credit_balance_exhausted"]);
+
+/** True when an error's `type` or `code` (from an APIError or a raw response body) marks billing exhaustion. */
+export function isBillingExhaustedIndicator(type: unknown, code: unknown): boolean {
+  return (typeof type === "string" && BILLING_EXHAUSTED_TYPES.has(type))
+    || (typeof code === "string" && BILLING_EXHAUSTED_CODES.has(code));
+}
+
+export function isBillingExhaustedError(error: APIError): boolean {
+  return isBillingExhaustedIndicator(error.type, error.code);
+}
 
 /**
  * Provider failure classification.
@@ -28,7 +49,9 @@ export function classifyProviderError(error: unknown): AiProviderFailureKind {
 
   if (error instanceof APIError) {
     const status = error.status;
-    if (status === 429) return error.code === "insufficient_quota" ? "provider_rejected" : "transient";
+    // Stage R7: billing exhaustion first, before the generic 429 (rate limit) rule.
+    if (isBillingExhaustedError(error)) return "provider_rejected";
+    if (status === 429) return "transient";
     if (status === 408 || status === 409) return "transient";
     if (typeof status === "number" && status >= 500) return "transient";
     return "provider_rejected";
@@ -45,6 +68,8 @@ export function isRetryableProviderFailure(kind: AiProviderFailureKind | undefin
  * The provider returned a response whose content cannot be used. Carries the response's usage, since
  * it was billed, and (Stage 2C) a fixed reason code. Its message is fixed per code: it never
  * contains model output (a JSON.parse error, for one, quotes the text it failed on).
+ * Invalid-JSON investigation (2026-12-11): optionally also the response's structural diagnostics
+ * (counts, enumerated codes and booleans only; see provider-output-diagnostics.ts).
  */
 export class AiProviderOutputError extends Error {
   constructor(
@@ -52,6 +77,7 @@ export class AiProviderOutputError extends Error {
     readonly usage: AiProviderUsage,
     options?: { cause?: unknown },
     readonly code: AiProviderOutputFailureCode = "schema_validation_failed",
+    readonly diagnostics?: ProviderOutputDiagnostics,
   ) {
     super(message, options);
     this.name = "AiProviderOutputError";
@@ -61,6 +87,11 @@ export class AiProviderOutputError extends Error {
 /** The fixed reason code of an unusable response, if the error carries one. */
 export function failureCodeFromError(error: unknown): AiProviderOutputFailureCode | undefined {
   return error instanceof AiProviderOutputError ? error.code : undefined;
+}
+
+/** The structural diagnostics of an unusable response, if the error carries them. */
+export function outputDiagnosticsFromError(error: unknown): ProviderOutputDiagnostics | undefined {
+  return error instanceof AiProviderOutputError ? error.diagnostics : undefined;
 }
 
 /**

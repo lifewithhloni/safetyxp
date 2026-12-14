@@ -1,4 +1,4 @@
-import type { AIProvider, EmployeeRiskContext, RiskInsight } from "@/services/ai/ai-provider";
+import { learningObjectivesFromAnalysis, type AIProvider, type EmployeeRiskContext, type RiskInsight } from "@/services/ai/ai-provider";
 import type { ContentGroundingResult } from "@/services/ai/ai-schemas";
 import { countExcerptWords, GENERATED_ITEM_COUNT_RANGES, MIN_SOURCE_EXCERPT_WORDS, ruleSharesWordsWithExcerpt } from "@/services/ai/content-validation.service";
 import type { AiProviderResponse } from "@/types/ai-content";
@@ -58,6 +58,8 @@ function extraLessons(document: PolicyDocumentMetadata, text: string, existing: 
     title: `Applying the policy in practice, part ${i + 1}`,
     description: "Work through how the policy's requirements apply during a normal shift.",
     content: "This lesson walks through the policy requirements as they apply to everyday work. For each requirement, consider when it applies, who is responsible and what a safe outcome looks like. If anything is unclear, ask your supervisor before starting the task.",
+    workplaceExamples: ["Before a shift, a team checks which requirements apply to the task they are about to start."],
+    keyTakeaways: ["Check which requirements apply before you start.", "Ask your supervisor when something is unclear."],
     estimatedMinutes: 6,
     objectives: ["Apply the policy requirements to daily tasks"],
     order: existing + i + 1,
@@ -92,6 +94,12 @@ function extraScenarios(document: PolicyDocumentMetadata, text: string, existing
     options: ["Skip the step to save time", "Follow the policy and raise the concern with a supervisor", "Let the colleague decide", "Do the step later"],
     correctResponse: "Follow the policy and raise the concern with a supervisor",
     explanation: "Time pressure never removes a policy requirement; concerns go to a supervisor.",
+    consequences: [
+      { option: "Skip the step to save time", consequence: "The risk the step controls is left in place and someone could be hurt." },
+      { option: "Follow the policy and raise the concern with a supervisor", consequence: "The work is done safely and the pressure is dealt with by the right person." },
+      { option: "Let the colleague decide", consequence: "The requirement may be missed and nobody takes responsibility for it." },
+      { option: "Do the step later", consequence: "The work starts without the protection the step provides." },
+    ],
     learningObjective: "Follow policy requirements under time pressure.",
     xpReward: 120,
     status: "AI_GENERATED" as const,
@@ -144,6 +152,12 @@ export class MockAIProvider implements AIProvider {
         sentiment: "Neutral",
         potentialAmbiguities: ["Clarify escalation threshold for repeated hazards."],
         potentialSafetySensitiveStatements: ["Never block emergency exits."],
+        learningObjectives: [
+          "Explain the core safety requirements in the policy.",
+          "Identify workplace hazards and appropriate reporting steps.",
+          "Describe correct emergency response behaviours.",
+        ],
+        hazards: ["Blocked emergency exits", "Unreported workplace hazards"],
         status: "AI_GENERATED",
       },
     };
@@ -171,15 +185,8 @@ export class MockAIProvider implements AIProvider {
     };
   }
 
-  async generateLearningObjectives(document: PolicyDocumentMetadata, _analysis: PolicyAnalysis, _text: string): Promise<AiProviderResponse<string[]>> {
-    return {
-      success: true,
-      data: [
-        "Explain the core safety requirements in the policy.",
-        "Identify workplace hazards and appropriate reporting steps.",
-        "Describe correct emergency response behaviours.",
-      ],
-    };
+  async generateLearningObjectives(_document: PolicyDocumentMetadata, analysis: PolicyAnalysis, _text: string): Promise<AiProviderResponse<string[]>> {
+    return learningObjectivesFromAnalysis(analysis);
   }
 
   async generateLessons(document: PolicyDocumentMetadata, _analysis: PolicyAnalysis, text: string): Promise<AiProviderResponse<LearningModule[]>> {
@@ -189,6 +196,8 @@ export class MockAIProvider implements AIProvider {
           title: "Policy overview and purpose",
           description: "Introduce the safety policy and explain why it exists.",
           content: "This policy sets out the safety rules that apply to everyone on site. It explains why the rules exist, who they apply to and what is expected of each employee. Following it protects you, your colleagues and visitors, and non-compliance can lead to serious incidents.",
+          workplaceExamples: ["A new starter asks which rules apply to them and is shown the policy before beginning work."],
+          keyTakeaways: ["The policy applies to everyone on site.", "Ask if you are unsure what it requires of you."],
           estimatedMinutes: 8,
           objectives: ["Define the policy scope", "Recognise why compliance matters"],
           order: 1,
@@ -202,6 +211,8 @@ export class MockAIProvider implements AIProvider {
           title: "Hazard identification and reporting",
           description: "Review how to identify common hazards and report them correctly.",
           content: "A hazard is anything that could cause harm, such as a blocked exit, a spill or damaged equipment. When you identify a hazard, make the area safe if you can do so without risk, then report it to your supervisor straight away using the site reporting procedure. Never assume someone else has already reported it.",
+          workplaceExamples: ["A spill is noticed near a walkway, so the area is kept clear and the supervisor is told."],
+          keyTakeaways: ["Report hazards straight away.", "Do not leave a hazard for someone else to report."],
           estimatedMinutes: 10,
           objectives: ["Identify hazards", "Report issues quickly"],
           order: 2,
@@ -255,6 +266,12 @@ export class MockAIProvider implements AIProvider {
           options: ["Ignore it", "Move it immediately", "Report and alert supervisor", "Wait for end of shift"],
           correctResponse: "Report and alert supervisor",
           explanation: "The correct choice protects people and brings the issue to a responsible authority.",
+          consequences: [
+            { option: "Ignore it", consequence: "People could be trapped if they need to leave quickly." },
+            { option: "Move it immediately", consequence: "The exit may be cleared, but someone could be injured moving it and the cause is not dealt with." },
+            { option: "Report and alert supervisor", consequence: "People nearby are warned and the exit is cleared safely." },
+            { option: "Wait for end of shift", consequence: "The exit stays unusable for the rest of the shift." },
+          ],
           learningObjective: "Respond safely to blocked exits.",
           xpReward: 180,
           status: "AI_GENERATED",
@@ -356,7 +373,7 @@ export class MockAIProvider implements AIProvider {
 
 function analysisIssuesFromText(text: string) {
   if (text.toLowerCase().includes("may")) {
-    return [{ message: "Ambiguous language detected in source policy.", severity: "warning" as const }];
+    return [{ message: "Ambiguous language detected in source policy.", severity: "warning" as const, category: "ambiguity" as const }];
   }
 
   return [];

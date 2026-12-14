@@ -86,13 +86,13 @@ describe("count ranges in the trusted prompt instructions", () => {
     expect(instructions).toContain(`- Return between ${min} and ${max} ${label} (inclusive). Never return fewer than ${min} or more than ${max}, and never invent, pad or repeat items to reach the minimum: every item must still meet the source reference rules.`);
     // Stage 2B intact: version, security rules first, no untrusted text in the instructions.
     expect(instructions.startsWith(`PROMPT_VERSION=${PROMPT_VERSION}\nSecurity rules for untrusted input`)).toBe(true);
-    expect(PROMPT_VERSION).toBe("1.3");
+    expect(PROMPT_VERSION).toBe("1.11");
     expect(instructions).not.toContain(POLICY_TITLE);
     expect(input.some((message) => message.content.includes(POLICY_SOURCE_TEXT))).toBe(true);
   });
 
   it("adds no count constraint to analysis, summary or grounding", () => {
-    for (const prompt of [buildPolicyAnalysisPrompt(POLICY_TITLE, POLICY_SOURCE_TEXT), buildSummaryPrompt(POLICY_TITLE, POLICY_SOURCE_TEXT), buildGroundingPrompt(POLICY_TITLE, POLICY_SOURCE_TEXT, "{}")]) {
+    for (const prompt of [buildPolicyAnalysisPrompt(POLICY_TITLE, POLICY_SOURCE_TEXT), buildSummaryPrompt(POLICY_TITLE, POLICY_SOURCE_TEXT), buildGroundingPrompt(POLICY_TITLE, POLICY_SOURCE_TEXT, "{}", POLICY_DOCUMENT_ID)]) {
       expect(prompt.instructions).not.toMatch(/Return between \d+ and \d+/);
     }
   });

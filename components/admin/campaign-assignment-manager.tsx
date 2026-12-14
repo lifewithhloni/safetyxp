@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { CampaignBulkAssignment } from "@/components/admin/campaign-bulk-assignment";
 import type {
   CampaignAssignmentData,
   CampaignAssignedParticipant,
@@ -358,6 +359,9 @@ export function CampaignAssignmentManager({
   }
 
   return (
+    <div className="space-y-6">
+    {/* R10.3-2D.5: all active employees or selected departments; reloads the list below afterwards. */}
+    <CampaignBulkAssignment campaignId={campaignId} onAssigned={() => void loadAssignments()} />
     <CampaignAssignmentPanel
       data={data}
       isLoading={isLoading}
@@ -376,5 +380,6 @@ export function CampaignAssignmentManager({
         );
       }}
     />
+    </div>
   );
 }

@@ -14,11 +14,13 @@ import {
   OpenAIProvider,
 } from "@/services/ai/providers/openai.provider";
 import type { PolicyAnalysis, PolicyDocumentMetadata } from "@/types/ai-content";
+import { APIError, RateLimitError } from "openai/error";
 import {
   POLICY_DOCUMENT_ID,
   POLICY_SOURCE_TEXT,
   POLICY_TITLE,
   validLessonListOutput,
+  validQuizListOutput,
 } from "@/test/fixtures/openai-provider-responses";
 
 const metadata: PolicyDocumentMetadata = {
@@ -149,8 +151,30 @@ describe("OpenAIProvider — retries through the real SDK", () => {
     const { fetch, calls } = fakeFetch([errorReply(status, code)]);
     const result = await new OpenAIProvider("sk-test-not-real", "gpt-test", { fetch }).generateLessons(metadata, analysis, POLICY_SOURCE_TEXT);
 
-    // 429 is retried by the SDK itself regardless of code; the job-level classification still refuses another attempt.
-    expect(calls).toHaveLength(status === 429 ? 2 : 1);
+    // Stage R7.1: a billing-exhaustion 429 is no longer retried by the SDK either (x-should-retry: false).
+    expect(calls).toHaveLength(1);
+    expect(result).toMatchObject({ success: false, failureKind: "provider_rejected" });
+  });
+
+  it("Stage R7: the live billing-exhaustion 429 body (type insufficient_quota, code credit_balance_exhausted) is provider_rejected through the real SDK", async () => {
+    const live: FakeReply = { status: 429, body: { error: { message: "redacted", type: "insufficient_quota", param: null, code: "credit_balance_exhausted" } } };
+    const { fetch, calls } = fakeFetch([live]);
+    const result = await new OpenAIProvider("sk-test-not-real", "gpt-6-luna", { fetch }).generateSummary(metadata, analysis, POLICY_SOURCE_TEXT);
+
+    // Stage R7.1: the SDK no longer retries a confirmed billing 429: exactly one send.
+    expect(calls).toHaveLength(1);
+    expect(result).toMatchObject({ success: false, failureKind: "provider_rejected" });
+  });
+
+  it("Stage R7: a billing 429 under a budget without SDK retries is one send and provider_rejected", async () => {
+    const live: FakeReply = { status: 429, body: { error: { message: "redacted", type: "insufficient_quota", param: null, code: "credit_balance_exhausted" } } };
+    const { fetch, calls } = fakeFetch([live]);
+    const provider = new OpenAIProvider("sk-test-not-real", "gpt-6-luna", { fetch });
+    provider.setRequestBudget({ deadline: Date.now() + OPENAI_RETRY_BUDGET_MS - 1_000, now: Date.now });
+
+    const result = await provider.generateSummary(metadata, analysis, POLICY_SOURCE_TEXT);
+
+    expect(calls).toHaveLength(1);
     expect(result).toMatchObject({ success: false, failureKind: "provider_rejected" });
   });
 
@@ -212,5 +236,101 @@ describe("OpenAIProvider — provider-reported usage", () => {
     const result = await new OpenAIProvider("sk-test-not-real", "gpt-test", { fetch }).generateLessons(metadata, analysis, POLICY_SOURCE_TEXT);
 
     expect(result.usage).toEqual({ reported: false, model: "gpt-test" });
+  });
+});
+
+describe("Stage R7.1: the SDK does not retry a confirmed billing-exhaustion 429", () => {
+  const billingReply = (error: Record<string, unknown>): FakeReply => ({
+    status: 429,
+    body: { error: { message: "You exceeded your current quota.", param: null, ...error } },
+    headers: { "x-request-id": "req_billing_test" },
+  });
+
+  it.each([
+    ["the live response shape (type insufficient_quota, code credit_balance_exhausted)", { type: "insufficient_quota", code: "credit_balance_exhausted" }],
+    ["type insufficient_quota only", { type: "insufficient_quota", code: null }],
+    ["code credit_balance_exhausted only", { type: null, code: "credit_balance_exhausted" }],
+    ["code insufficient_quota only (older shape)", { type: null, code: "insufficient_quota" }],
+  ])("%s: exactly one send, provider_rejected, no fabricated usage", async (_label, error) => {
+    const { fetch, calls } = fakeFetch([billingReply(error), { status: 200, body: responsesBody(validLessonListOutput) }]);
+    const result = await new OpenAIProvider("sk-test-not-real", "gpt-test", { fetch }).generateLessons(metadata, analysis, POLICY_SOURCE_TEXT);
+
+    expect(calls).toHaveLength(1);
+    expect(result).toMatchObject({ success: false, failureKind: "provider_rejected" });
+    // Sent without reported usage: no token counts are invented.
+    expect(result.usage).toEqual({ reported: false, model: "gpt-test" });
+  });
+
+  it.each([
+    ["an ordinary request rate limit", { status: 429, body: { error: { message: "Rate limit reached", type: "requests", code: "rate_limit_exceeded" } } }],
+    ["an ordinary token rate limit", { status: 429, body: { error: { message: "Rate limit reached", type: "tokens", code: "rate_limit_exceeded" } } }],
+    ["a 429 without an error type or code", { status: 429, body: { error: { message: "Too many requests" } } }],
+    ["a 429 whose body is not JSON", { status: 429, body: undefined, raw: "<html>Too Many Requests</html>" }],
+    ["a 500 server error", { status: 500, body: { error: { message: "server error", type: "server_error", code: null } } }],
+  ])("%s keeps the existing single SDK retry (two sends)", async (_label, reply) => {
+    const calls: unknown[] = [];
+    const fetch = jest.fn(async () => {
+      calls.push(1);
+      const r = reply as { status: number; body?: unknown; raw?: string };
+      return new Response(r.raw ?? JSON.stringify(r.body), { status: r.status, headers: { "content-type": r.raw ? "text/html" : "application/json", "retry-after-ms": "1" } });
+    }) as unknown as typeof globalThis.fetch;
+    const result = await new OpenAIProvider("sk-test-not-real", "gpt-test", { fetch }).generateQuiz(metadata, analysis, POLICY_SOURCE_TEXT);
+
+    expect(calls).toHaveLength(2);
+    expect(result).toMatchObject({ success: false, failureKind: "transient" });
+  });
+
+  it("a network failure keeps the existing single SDK retry (two sends)", async () => {
+    let calls = 0;
+    const fetch = (async () => { calls += 1; throw new TypeError("fetch failed"); }) as unknown as typeof globalThis.fetch;
+    const result = await new OpenAIProvider("sk-test-not-real", "gpt-test", { fetch }).generateQuiz(metadata, analysis, POLICY_SOURCE_TEXT);
+
+    expect(calls).toBe(2);
+    expect(result).toMatchObject({ success: false, failureKind: "transient", usage: { reported: false } });
+  });
+
+  it("preserves the original 429 status, error body and headers in the SDK's error (only x-should-retry is added)", async () => {
+    const original = { message: "You exceeded your current quota.", type: "insufficient_quota", param: null, code: "credit_balance_exhausted" };
+    const { fetch, calls } = fakeFetch([{ status: 429, body: { error: original }, headers: { "x-request-id": "req_billing_test" } }]);
+    const provider = new OpenAIProvider("sk-test-not-real", "gpt-test", { fetch });
+    const client = (provider as unknown as { client: { responses: { create: (body: unknown) => Promise<unknown> } } }).client;
+
+    const error = await client.responses.create({ model: "gpt-test", input: "x" }).then(() => null, (e: unknown) => e);
+
+    expect(calls).toHaveLength(1);
+    expect(error).toBeInstanceOf(RateLimitError);
+    const apiError = error as APIError;
+    expect(apiError.status).toBe(429);
+    expect(apiError.error).toEqual(original);
+    expect(apiError).toMatchObject({ type: "insufficient_quota", code: "credit_balance_exhausted", param: null, requestID: "req_billing_test" });
+    expect(apiError.message).toBe(`429 ${original.message}`);
+    expect(apiError.headers?.get("content-type")).toBe("application/json");
+    expect(apiError.headers?.get("x-should-retry")).toBe("false");
+  });
+
+  it("concurrent requests keep their own retry behaviour: billing is not retried, a rate limit is", async () => {
+    const sends: Record<string, number> = {};
+    const fetch = (async (_url: unknown, init?: { body?: unknown }) => {
+      const format = (JSON.parse(String(init?.body)) as { text: { format: { name: string } } }).text.format.name;
+      sends[format] = (sends[format] ?? 0) + 1;
+      const headers = { "content-type": "application/json", "retry-after-ms": "1" };
+      if (format === "lesson_list") {
+        return new Response(JSON.stringify({ error: { message: "quota", type: "insufficient_quota", code: "credit_balance_exhausted" } }), { status: 429, headers });
+      }
+      if (sends[format] === 1) {
+        return new Response(JSON.stringify({ error: { message: "rate", type: "requests", code: "rate_limit_exceeded" } }), { status: 429, headers });
+      }
+      return new Response(JSON.stringify(responsesBody(validQuizListOutput)), { status: 200, headers });
+    }) as unknown as typeof globalThis.fetch;
+    const provider = new OpenAIProvider("sk-test-not-real", "gpt-test", { fetch });
+
+    const [billing, rateLimited] = await Promise.all([
+      provider.generateLessons(metadata, analysis, POLICY_SOURCE_TEXT),
+      provider.generateQuiz(metadata, analysis, POLICY_SOURCE_TEXT),
+    ]);
+
+    expect(sends).toEqual({ lesson_list: 1, quiz_question_list: 2 });
+    expect(billing).toMatchObject({ success: false, failureKind: "provider_rejected" });
+    expect(rateLimited).toMatchObject({ success: true });
   });
 });

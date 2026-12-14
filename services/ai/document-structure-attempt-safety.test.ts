@@ -220,7 +220,7 @@ describe("R4b.1 stale structure deletion protection", () => {
     const outcomeA = await retry();
 
     expect(outcomeB).toEqual({ kind: "extracted", documentId: DOC, structureStatus: "ready", job: { status: "held", jobId: "job-held-1" } });
-    expect(outcomeA).toEqual({ kind: "failed", documentId: DOC, stage: "extraction" });
+    expect(outcomeA).toEqual({ kind: "failed", documentId: DOC, stage: "extraction", failureCode: "processing_error" });
     // B's text, token and structure row are all intact.
     const doc = state.documents[0];
     expect(doc).toMatchObject({ processing_status: "ready", extracted_text: TEXT_B, text_sha256: sha(TEXT_B) });
@@ -244,7 +244,7 @@ describe("R4b.1 stale structure deletion protection", () => {
     ]);
     mockPdf.texts = [TEXT_A];
 
-    await expect(retry()).resolves.toEqual({ kind: "failed", documentId: DOC, stage: "extraction" });
+    await expect(retry()).resolves.toEqual({ kind: "failed", documentId: DOC, stage: "extraction", failureCode: "processing_error" });
 
     // Nothing was deleted; the foreign key refused the text change; the attempt was marked failed.
     expect(log.deletes).toEqual([]);
@@ -266,7 +266,7 @@ describe("R4b.1 stale structure write protection", () => {
     stallAThenRunB(state);
     mockPdf.texts = [TEXT_B, TEXT_B];
 
-    await expect(retry()).resolves.toEqual({ kind: "failed", documentId: DOC, stage: "extraction" });
+    await expect(retry()).resolves.toEqual({ kind: "failed", documentId: DOC, stage: "extraction", failureCode: "processing_error" });
 
     expect(log.upserts).toHaveLength(1); // B's only
     expect(log.deletes).toEqual([]);
@@ -333,7 +333,7 @@ describe("R4b.1 ownership change at the concurrency boundary", () => {
       }
     };
 
-    await expect(retry()).resolves.toEqual({ kind: "failed", documentId: DOC, stage: "extraction" });
+    await expect(retry()).resolves.toEqual({ kind: "failed", documentId: DOC, stage: "extraction", failureCode: "processing_error" });
     expect(state.documents[0]).toMatchObject({ processing_status: "extracting", processing_started_at: tokenB, extracted_text: null });
     expect(log.deletes).toEqual([]);
     expect(log.upserts).toEqual([]);

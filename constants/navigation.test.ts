@@ -14,7 +14,6 @@ describe("employee navigation", () => {
       { href: "/certificates", label: "Certificates", available: true },
       { href: "/rewards", label: "Rewards", available: true },
       { href: "/today#progress", label: "My Progress", available: true },
-      { href: "/today#resources", label: "Resources", available: true },
       { href: "/help", label: "Help & Support", available: true },
     ]);
   });
